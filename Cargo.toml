@@ -1,8 +1,8 @@
 [package]
 name = "zerohermes"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "Ultra-lightweight, single-binary Rust AI agent harness with token economy, two-tier SQLite FTS5 memory, self-evolving skills, and ACP v1 stdio support."
+description = "Ultra-lightweight, single-binary Rust AI agent harness with token economy, two-tier SQLite FTS5 memory, self-evolving skills, ACP v1 stdio support, and optional git worktree isolation."
 license = "MIT"
 
 [dependencies]

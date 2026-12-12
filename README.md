@@ -27,6 +27,11 @@ Most agent frameworks trade away speed, cost efficiency, and inspectability for 
   - Run `zerohermes --acp` to speak newline-delimited JSON-RPC 2.0 over stdio (`initialize`, `session/new`, `session/prompt`, `session/cancel`, plus `session/update` notifications for `available_commands_update`, `tool_call`, `tool_call_update`, and `agent_message_chunk`).
   - Strict stdout hygiene: only valid JSON-RPC 2.0 frames are emitted to `stdout`; all diagnostics go to `stderr`.
   - Session-scoped `cwd` for `bash_exec`, `read_file`, `write_file`, and `.planning/` checkpoints, sharing the exact same Reason → Act → Observe engine as CLI mode.
+- **Optional Git Worktree Task Isolation (v0.4):**
+  - For multi-file or risky code modifications inside a Git repository, `checkpoint_start(task, plan_markdown, use_worktree: true)` creates an isolated branch (`zerohermes/<sanitized-slug>-<short-id>`) checked out under `<temp_dir>/zerohermes-worktrees/<repo_name>-<short-id>` and switches active tool execution (`bash_exec`, `read_file`, `write_file`) to that worktree, leaving the user's primary branch (`main`/`master`) and working tree untouched.
+  - Worktree metadata (`worktree_path`, `worktree_branch`) is persisted in SQLite `checkpoints` (with backward-compatible automatic migration for existing `state.db` files).
+  - Marking a worktree-backed checkpoint `completed` or `failed` via `checkpoint_update` returns a compact `git status --short` + `git diff --stat` summary along with the branch name and path for easy review/merge or cleanup.
+  - `/resume` automatically re-attaches the session's `cwd` to the checkpoint's worktree if it still exists on disk; non-Git directories degrade gracefully with a clear notice.
 - **Runtime Safety Guard:**
   - Destructive shell commands (e.g., `rm -rf /`, `mkfs`, `dd if=`, block device overwrites, fork bombs) are blocked in Rust before `bash` is ever spawned.
 
@@ -43,9 +48,10 @@ zerohermes/
 └── src/
     ├── main.rs              # Config discovery, OpenAI client, shared turn runner, telemetry, loop breaker, CLI + --acp entry
     ├── acp.rs               # ACP v1 stdio JSON-RPC 2.0 server (sessions, slash commands, tool_call updates, cancel)
-    ├── memory.rs            # MEMORY.md reader + SQLite WAL/FTS5 memories, checkpoints & skill_usage store
+    ├── memory.rs            # MEMORY.md reader + SQLite WAL/FTS5 memories, checkpoints (with worktree migration) & skill_usage store
     ├── skills.rs            # 1-line skill indexer, usage-annotated /skills formatter, sanitized save_skill (bash -n)
-    └── tools.rs             # CWD-scoped tool schemas & executors (bash/file/memory/skills/checkpoints) + safety guard + clipping
+    ├── tools.rs             # CWD-scoped tool schemas & executors (bash/file/memory/skills/checkpoints) + safety guard + clipping
+    └── worktree.rs          # Optional Git worktree manager (sanitized zerohermes/* branches, summaries, safe cleanup)
 ```
 
 ## Quickstart
@@ -69,11 +75,25 @@ zerohermes/
 
 3. **Interactive Commands:**
    - `/stats` — Display cumulative session token usage, cache hit ratio, and total LLM turns
-   - `/resume` — Load the latest `in_progress` checkpoint + `.planning/task_plan.md` into the user turn (system prompt prefix untouched)
+   - `/resume` — Load the latest `in_progress` checkpoint + `task_plan.md` into the user turn (system prompt prefix untouched) and automatically re-attach the session's `cwd` to its Git worktree if present
    - `/skills` — Print the `skills/` index alongside per-skill usage counts (e.g. `check_disk.sh (uses: 3) — ...`)
-   - `/checkpoints` — Show recent task checkpoints from `state.db`
-   - `/reset` — Clear conversation history and rebuild the fixed system prompt
+   - `/checkpoints` — Show recent task checkpoints from `state.db` (including attached `zerohermes/*` worktree branch when used)
+   - `/worktrees` — List active `zerohermes/*` Git worktrees with branch name and path
+   - `/worktree-clean <path-or-branch> [--force]` — Safely remove a finished or discarded `zerohermes/*` worktree (refuses dirty worktrees unless `--force` is passed; never touches `main`/`master`)
+   - `/reset` — Clear conversation history, reset `cwd` to the base workspace, and rebuild the fixed system prompt
    - `/exit` or `/quit` — Exit the CLI
+
+## Git Worktree Isolation Workflow (v0.4)
+
+When tackling a multi-file refactor or risky edit inside a Git repository, ZeroHermes can isolate all file and shell mutations in a dedicated Git worktree:
+
+1. **Start isolated checkpoint:** The agent calls `checkpoint_start(task, plan_markdown, use_worktree: true)`. ZeroHermes shells out directly to the system `git` binary (via `Command::arg`, never `sh -c`) to create branch `zerohermes/<sanitized-slug>-<short-id>` checked out under `<temp_dir>/zerohermes-worktrees/<repo_name>-<short-id>`, persists `worktree_path` and `worktree_branch` in `state.db`, and switches session tool execution (`bash_exec`, `read_file`, `write_file`) to that directory. Your primary branch (`main`/`master`) and uncommitted files stay untouched.
+2. **Finish & review:** When `checkpoint_update` marks the checkpoint `completed` or `failed`, its output includes a compact `git status --short` + `git diff --stat` summary, branch name, and path.
+3. **Resume across restarts:** Running `/resume` (in CLI or ACP mode) loads the latest `in_progress` checkpoint and automatically re-attaches the session's `cwd` to the saved worktree directory.
+4. **Inspect or clean up:**
+   - `/worktrees` lists all active `zerohermes/*` worktrees for the current repository.
+   - `/worktree-clean <path-or-branch>` removes a clean worktree safely; pass `--force` to discard uncommitted changes in a `zerohermes/*` worktree.
+   - Outside a Git repository, worktree requests and commands degrade gracefully with a clear notice without crashing.
 
 ## Using with T3 Code (Local ACP)
 
@@ -94,4 +114,4 @@ ZeroHermes can be attached directly as a **Local ACP** provider in [T3 Code](htt
      - `OPENROUTER_API_KEY=<your_api_key>` *(or whichever variable `api_key_env` references in `zerohermes.toml`)*
      - Optional overrides: `ZEROHERMES_CONFIG`, `ZEROHERMES_API_URL`, `ZEROHERMES_MODEL`, `ZEROHERMES_API_KEY_ENV`, `ZEROHERMES_API_KEY`
 
-3. **In-session slash commands** advertised automatically via `available_commands_update`: `/stats`, `/skills`, `/checkpoints`, `/resume`, `/reset`.
+3. **In-session slash commands** advertised automatically via `available_commands_update`: `/stats`, `/skills`, `/checkpoints`, `/worktrees`, `/worktree-clean`, `/resume`, `/reset`.

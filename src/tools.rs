@@ -1,5 +1,6 @@
 use crate::memory::MemoryStore;
 use crate::skills;
+use crate::worktree;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ pub struct ToolContext<'a> {
     pub memory: &'a MemoryStore,
     pub skills_dir: &'a Path,
     pub planning_dir: &'a Path,
-    pub cwd: &'a Path,
+    pub cwd: &'a mut PathBuf,
     pub max_output_lines: usize,
     pub max_output_chars: usize,
 }
@@ -189,7 +190,7 @@ pub fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "checkpoint_start",
-                "description": "Start a crash-safe checkpoint for a multi-step or long-running task (NEVER call for simple 1-turn queries). Writes .planning/task_plan.md and .planning/progress.md and inserts an in_progress row in state.db. Returns the checkpoint id.",
+                "description": "Start a crash-safe checkpoint for a multi-step or long-running task (NEVER call for simple 1-turn queries). Writes task_plan.md and progress.md and inserts an in_progress row in state.db. Set use_worktree: true ONLY for multi-file or risky code changes inside a Git repo so edits stay isolated from the user's main working tree. Returns the checkpoint id.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -199,7 +200,11 @@ pub fn tool_definitions() -> Value {
                         },
                         "plan_markdown": {
                             "type": "string",
-                            "description": "Markdown checklist/plan saved to .planning/task_plan.md."
+                            "description": "Markdown checklist/plan saved to task_plan.md."
+                        },
+                        "use_worktree": {
+                            "type": "boolean",
+                            "description": "Optional (default false). When true inside a Git repo, creates an isolated git worktree branch (zerohermes/<slug>-<id>) and switches tool execution cwd to it."
                         }
                     },
                     "required": ["task", "plan_markdown"]
@@ -286,6 +291,8 @@ struct ReadSkillArgs {
 struct CheckpointStartArgs {
     task: String,
     plan_markdown: String,
+    #[serde(default)]
+    use_worktree: bool,
 }
 
 #[derive(Deserialize)]
@@ -296,7 +303,7 @@ struct CheckpointUpdateArgs {
     note: String,
 }
 
-pub async fn execute_tool(name: &str, args_json: &str, ctx: &ToolContext<'_>) -> ToolExecution {
+pub async fn execute_tool(name: &str, args_json: &str, ctx: &mut ToolContext<'_>) -> ToolExecution {
     if name == "bash_exec" {
         return match serde_json::from_str::<BashExecArgs>(args_json) {
             Ok(args) => match run_bash_exec(args, ctx).await {
@@ -508,7 +515,7 @@ async fn run_bash_exec(
     child
         .arg("-c")
         .arg(&args.command)
-        .current_dir(ctx.cwd)
+        .current_dir(ctx.cwd.as_path())
         .kill_on_drop(true);
 
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.output())
@@ -720,7 +727,7 @@ fn run_read_skill(args: ReadSkillArgs, ctx: &ToolContext<'_>) -> Result<String, 
 
 async fn run_checkpoint_start(
     args: CheckpointStartArgs,
-    ctx: &ToolContext<'_>,
+    ctx: &mut ToolContext<'_>,
 ) -> Result<String, String> {
     let task = args.task.trim();
     let plan = args.plan_markdown.trim();
@@ -731,23 +738,64 @@ async fn run_checkpoint_start(
         return Err("checkpoint_start requires a non-empty `plan_markdown`".to_string());
     }
 
-    tokio::fs::create_dir_all(ctx.planning_dir)
+    let mut worktree_info: Option<worktree::WorktreeInfo> = None;
+    let mut worktree_notice: Option<String> = None;
+
+    if args.use_worktree {
+        if worktree::is_git_repo(ctx.cwd.as_path()) {
+            let root = worktree::repo_root(ctx.cwd.as_path())?;
+            let wt = worktree::create_worktree(&root, task)?;
+            *ctx.cwd = wt.path.clone();
+            worktree_info = Some(wt);
+        } else {
+            worktree_notice = Some(format!(
+                "Note: worktree isolation was requested, but `{}` is not a Git repository; continuing in the current working directory without a worktree.",
+                ctx.cwd.display()
+            ));
+        }
+    }
+
+    let effective_planning_dir = match &worktree_info {
+        Some(wt) => worktree::planning_dir_for_worktree(&wt.path),
+        None => ctx.planning_dir.to_path_buf(),
+    };
+
+    tokio::fs::create_dir_all(&effective_planning_dir)
         .await
         .map_err(|e| {
             format!(
                 "failed to create planning directory `{}`: {e}",
-                ctx.planning_dir.display()
+                effective_planning_dir.display()
             )
         })?;
 
-    let id = ctx.memory.create_checkpoint(task, "initialized")?;
+    let wt_path_str = worktree_info
+        .as_ref()
+        .map(|wt| wt.path.to_string_lossy().to_string());
+    let wt_branch_str = worktree_info.as_ref().map(|wt| wt.branch.as_str());
+
+    let id = ctx.memory.create_checkpoint_with_worktree(
+        task,
+        "initialized",
+        wt_path_str.as_deref(),
+        wt_branch_str,
+    )?;
     let ts = ctx.memory.current_utc_timestamp()?;
 
-    let plan_path = ctx.planning_dir.join("task_plan.md");
-    let progress_path = ctx.planning_dir.join("progress.md");
+    let plan_path = effective_planning_dir.join("task_plan.md");
+    let progress_path = effective_planning_dir.join("progress.md");
+
+    let worktree_header = match &worktree_info {
+        Some(wt) => format!(
+            "- **Worktree Branch:** `{}`\n- **Worktree Path:** `{}`\n",
+            wt.branch,
+            wt.path.display()
+        ),
+        None => String::new(),
+    };
 
     let plan_doc = format!(
-        "# Task Plan (Checkpoint #{id})\n\n- **Task:** {task}\n- **Started:** {ts}\n\n{plan}\n"
+        "# Task Plan (Checkpoint #{id})\n\n- **Task:** {task}\n- **Started:** {ts}\n{worktree_header}\n{plan}\n"
     );
     tokio::fs::write(&plan_path, plan_doc)
         .await
@@ -760,11 +808,22 @@ async fn run_checkpoint_start(
         .await
         .map_err(|e| format!("failed to write `{}`: {e}", progress_path.display()))?;
 
-    Ok(format!(
+    let mut summary = format!(
         "Checkpoint #{id} started (status: in_progress). Wrote {} and {}.",
         plan_path.display(),
         progress_path.display()
-    ))
+    );
+    if let Some(wt) = &worktree_info {
+        summary.push_str(&format!(
+            "\nIsolated git worktree created: branch `{}` at `{}`. Active session tool cwd switched to worktree.",
+            wt.branch,
+            wt.path.display()
+        ));
+    } else if let Some(notice) = worktree_notice {
+        summary.push_str(&format!("\n{notice}"));
+    }
+
+    Ok(summary)
 }
 
 async fn run_checkpoint_update(
@@ -776,18 +835,25 @@ async fn run_checkpoint_update(
     let note = args.note.trim();
 
     ctx.memory.update_checkpoint(args.id, status, step)?;
+    let cp = ctx.memory.get_checkpoint(args.id)?;
     let ts = ctx.memory.current_utc_timestamp()?;
 
-    tokio::fs::create_dir_all(ctx.planning_dir)
+    let effective_planning_dir = cp
+        .as_ref()
+        .and_then(|c| c.worktree_path.as_deref())
+        .map(|p| worktree::planning_dir_for_worktree(Path::new(p)))
+        .unwrap_or_else(|| ctx.planning_dir.to_path_buf());
+
+    tokio::fs::create_dir_all(&effective_planning_dir)
         .await
         .map_err(|e| {
             format!(
                 "failed to create planning directory `{}`: {e}",
-                ctx.planning_dir.display()
+                effective_planning_dir.display()
             )
         })?;
 
-    let progress_path = ctx.planning_dir.join("progress.md");
+    let progress_path = effective_planning_dir.join("progress.md");
     let entry = format!(
         "- [{ts}] [checkpoint #{} | {status}] {step} — {}\n",
         args.id,
@@ -807,11 +873,30 @@ async fn run_checkpoint_update(
         .await
         .map_err(|e| format!("failed to flush `{}`: {e}", progress_path.display()))?;
 
-    Ok(format!(
+    let mut response = format!(
         "Updated checkpoint #{} -> status={status}, step=`{step}`, appended note to {}.",
         args.id,
         progress_path.display()
-    ))
+    );
+
+    if matches!(status, "completed" | "failed") {
+        if let Some(ref checkpoint) = cp {
+            if let (Some(wt_path), Some(wt_branch)) = (
+                checkpoint.worktree_path.as_deref(),
+                checkpoint.worktree_branch.as_deref(),
+            ) {
+                let wt_summary = match worktree::worktree_summary(Path::new(wt_path)) {
+                    Ok(s) => s,
+                    Err(e) => format!("(unable to read worktree summary: {e})"),
+                };
+                response.push_str(&format!(
+                    "\n\n[worktree summary]\nbranch: {wt_branch}\npath: {wt_path}\n{wt_summary}\nHint: review/merge `{wt_branch}` or remove it via `/worktree-clean {wt_branch}`."
+                ));
+            }
+        }
+    }
+
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -892,11 +977,12 @@ mod tests {
         let skills_dir = tmp_root.join("skills");
         let planning_dir = tmp_root.join(".planning");
         let store = MemoryStore::open_in_memory().expect("in-memory store");
-        let ctx = ToolContext {
+        let mut active_cwd = tmp_root.clone();
+        let mut ctx = ToolContext {
             memory: &store,
             skills_dir: &skills_dir,
             planning_dir: &planning_dir,
-            cwd: &tmp_root,
+            cwd: &mut active_cwd,
             max_output_lines: 40,
             max_output_chars: 4000,
         };
@@ -904,7 +990,7 @@ mod tests {
         let start_res = execute_tool(
             "checkpoint_start",
             r#"{"task":"Upgrade to v0.2","plan_markdown":"- [ ] Telemetry\n- [ ] Loop breaker"}"#,
-            &ctx,
+            &mut ctx,
         )
         .await;
         assert!(!start_res.is_error, "unexpected error: {}", start_res.output);
@@ -922,7 +1008,7 @@ mod tests {
         let upd_res = execute_tool(
             "checkpoint_update",
             r#"{"id":1,"status":"completed","step":"verified","note":"All unit tests green"}"#,
-            &ctx,
+            &mut ctx,
         )
         .await;
         assert!(!upd_res.is_error, "unexpected error: {}", upd_res.output);
@@ -945,11 +1031,12 @@ mod tests {
         let skills_dir = tmp_root.join("skills");
         let planning_dir = tmp_root.join(".planning");
         let store = MemoryStore::open_in_memory().expect("in-memory store");
-        let ctx = ToolContext {
+        let mut active_cwd = tmp_root.clone();
+        let mut ctx = ToolContext {
             memory: &store,
             skills_dir: &skills_dir,
             planning_dir: &planning_dir,
-            cwd: &tmp_root,
+            cwd: &mut active_cwd,
             max_output_lines: 40,
             max_output_chars: 4000,
         };
@@ -958,14 +1045,14 @@ mod tests {
             .expect("save skill");
 
         // Missing skill must NOT record usage
-        let missing = execute_tool("read_skill", r#"{"name":"nonexistent"}"#, &ctx).await;
+        let missing = execute_tool("read_skill", r#"{"name":"nonexistent"}"#, &mut ctx).await;
         assert!(missing.is_error);
         assert!(store.get_skill_usage_counts().unwrap().is_empty());
 
         // Successful reads increment usage counter
-        let first = execute_tool("read_skill", r#"{"name":"check_disk"}"#, &ctx).await;
+        let first = execute_tool("read_skill", r#"{"name":"check_disk"}"#, &mut ctx).await;
         assert!(!first.is_error);
-        let second = execute_tool("read_skill", r#"{"name":"check_disk.sh"}"#, &ctx).await;
+        let second = execute_tool("read_skill", r#"{"name":"check_disk.sh"}"#, &mut ctx).await;
         assert!(!second.is_error);
 
         let counts = store.get_skill_usage_counts().unwrap();
@@ -985,11 +1072,12 @@ mod tests {
         let skills_dir = tmp_root.join("skills");
         let planning_dir = tmp_root.join(".planning");
         let store = MemoryStore::open_in_memory().expect("in-memory store");
-        let ctx = ToolContext {
+        let mut active_cwd = tmp_root.clone();
+        let mut ctx = ToolContext {
             memory: &store,
             skills_dir: &skills_dir,
             planning_dir: &planning_dir,
-            cwd: &tmp_root,
+            cwd: &mut active_cwd,
             max_output_lines: 40,
             max_output_chars: 4000,
         };
@@ -997,18 +1085,18 @@ mod tests {
         let write_res = execute_tool(
             "write_file",
             r#"{"path":"nested/hello.txt","content":"line one\nline two\n"}"#,
-            &ctx,
+            &mut ctx,
         )
         .await;
         assert!(!write_res.is_error, "write failed: {}", write_res.output);
         assert!(tmp_root.join("nested/hello.txt").is_file());
 
-        let read_res = execute_tool("read_file", r#"{"path":"nested/hello.txt"}"#, &ctx).await;
+        let read_res = execute_tool("read_file", r#"{"path":"nested/hello.txt"}"#, &mut ctx).await;
         assert!(!read_res.is_error, "read failed: {}", read_res.output);
         assert!(read_res.output.contains("1: line one"));
         assert!(read_res.output.contains("2: line two"));
 
-        let bash_res = execute_tool("bash_exec", r#"{"command":"pwd"}"#, &ctx).await;
+        let bash_res = execute_tool("bash_exec", r#"{"command":"pwd"}"#, &mut ctx).await;
         assert!(!bash_res.is_error, "bash failed: {}", bash_res.output);
         let canonical_root = std::fs::canonicalize(&tmp_root).unwrap_or(tmp_root.clone());
         let reported = std::fs::canonicalize(bash_res.output.trim())
@@ -1016,5 +1104,188 @@ mod tests {
         assert_eq!(reported, canonical_root);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    fn init_temp_git_repo(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "zerohermes_tools_git_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                status.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&status.stderr)
+            );
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@zerohermes.local"]);
+        run(&["config", "user.name", "ZeroHermes Test"]);
+        std::fs::write(dir.join("app.txt"), "v1\n").expect("write app.txt");
+        run(&["add", "app.txt"]);
+        run(&["commit", "-m", "initial commit"]);
+        std::fs::canonicalize(&dir).unwrap_or(dir)
+    }
+
+    #[tokio::test]
+    async fn checkpoint_start_use_worktree_isolates_writes_and_summarizes_on_complete() {
+        let repo = init_temp_git_repo("iso");
+        let db_path = repo
+            .parent()
+            .unwrap()
+            .join(format!("zerohermes_iso_state_{}.db", std::process::id()));
+        let skills_dir = repo.parent().unwrap().join("zerohermes_iso_skills");
+        let planning_dir = repo.join(".planning");
+        let store = MemoryStore::open(&db_path).expect("open sqlite state.db");
+
+        let mut active_cwd = repo.clone();
+        let mut ctx = ToolContext {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            cwd: &mut active_cwd,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+        };
+
+        // 1. Start checkpoint with use_worktree = true
+        let start_res = execute_tool(
+            "checkpoint_start",
+            r#"{"task":"Refactor Core Module","plan_markdown":"- [ ] Edit app.txt\n- [ ] Add isolated.txt","use_worktree":true}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!start_res.is_error, "unexpected error: {}", start_res.output);
+        assert!(start_res.output.contains("Isolated git worktree created"));
+        assert_ne!(*ctx.cwd, repo, "active cwd must switch to worktree");
+
+        let wt_path = ctx.cwd.clone();
+
+        // 2. Write a new file and modify a tracked file via write_file
+        let w1 = execute_tool(
+            "write_file",
+            r#"{"path":"isolated_only.txt","content":"only in worktree\n"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!w1.is_error, "write failed: {}", w1.output);
+
+        let w2 = execute_tool(
+            "write_file",
+            r#"{"path":"app.txt","content":"v1\nv2 isolated\n"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!w2.is_error, "write failed: {}", w2.output);
+
+        // 3. Verify main working tree is COMPLETELY untouched
+        assert!(!repo.join("isolated_only.txt").exists());
+        assert!(!repo.join(".planning").exists());
+        assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "v1\n");
+        let main_status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["status", "--porcelain"])
+            .output()
+            .expect("git status");
+        assert!(
+            String::from_utf8_lossy(&main_status.stdout).trim().is_empty(),
+            "main working tree must stay completely clean, got: {}",
+            String::from_utf8_lossy(&main_status.stdout)
+        );
+
+        // 4. Verify worktree metadata persisted in state.db across reopen
+        let reopened = MemoryStore::open(&db_path).expect("reopen state.db");
+        let persisted = reopened
+            .latest_in_progress_checkpoint()
+            .expect("query")
+            .expect("in_progress row");
+        assert_eq!(
+            persisted.worktree_path.as_deref(),
+            Some(wt_path.to_string_lossy().as_ref())
+        );
+        let branch = persisted
+            .worktree_branch
+            .clone()
+            .expect("worktree_branch saved");
+        assert!(branch.starts_with("zerohermes/refactor-core-module-"));
+
+        // 5. Complete checkpoint -> must include compact worktree summary
+        let upd_res = execute_tool(
+            "checkpoint_update",
+            &format!(
+                r#"{{"id":{},"status":"completed","step":"done","note":"Edits isolated"}}"#,
+                persisted.id
+            ),
+            &mut ctx,
+        )
+        .await;
+        assert!(!upd_res.is_error, "update failed: {}", upd_res.output);
+        assert!(upd_res.output.contains("[worktree summary]"));
+        assert!(upd_res.output.contains(&branch));
+        assert!(upd_res.output.contains("app.txt"));
+        assert!(upd_res.output.contains("isolated_only.txt"));
+
+        // 6. Clean up dirty worktree: non-force refused, force succeeds
+        assert!(worktree::remove_worktree(&repo, &wt_path, false).is_err());
+        worktree::remove_worktree(&repo, &wt_path, true).expect("force remove");
+        assert!(!wt_path.exists());
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_start_use_worktree_degrades_gracefully_outside_git_repo() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let non_git = std::env::temp_dir().join(format!("zerohermes_nongit_cp_{nanos}"));
+        std::fs::create_dir_all(&non_git).expect("mkdir");
+        let skills_dir = non_git.join("skills");
+        let planning_dir = non_git.join(".planning");
+        let store = MemoryStore::open_in_memory().expect("in-memory store");
+
+        let mut active_cwd = non_git.clone();
+        let mut ctx = ToolContext {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            cwd: &mut active_cwd,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+        };
+
+        let res = execute_tool(
+            "checkpoint_start",
+            r#"{"task":"Non-git task","plan_markdown":"- [ ] Step 1","use_worktree":true}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "must degrade gracefully, got: {}", res.output);
+        assert!(res.output.contains("not a Git repository"));
+        assert_eq!(*ctx.cwd, non_git);
+
+        let cp = store.latest_in_progress_checkpoint().unwrap().unwrap();
+        assert_eq!(cp.worktree_path, None);
+        assert_eq!(cp.worktree_branch, None);
+
+        let _ = std::fs::remove_dir_all(&non_git);
     }
 }

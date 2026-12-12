@@ -2,6 +2,7 @@ mod acp;
 mod memory;
 mod skills;
 mod tools;
+mod worktree;
 
 use memory::{Checkpoint, MemoryStore};
 use serde::{Deserialize, Serialize};
@@ -680,9 +681,45 @@ pub(crate) fn build_fixed_system_prompt(
     )
 }
 
+pub(crate) fn planning_dir_for_checkpoint(cp: &Checkpoint, fallback_planning_dir: &Path) -> PathBuf {
+    if let Some(wt_path) = cp.worktree_path.as_deref() {
+        let candidate = worktree::planning_dir_for_worktree(Path::new(wt_path));
+        if candidate.join("task_plan.md").is_file() || candidate.join("progress.md").is_file() {
+            return candidate;
+        }
+    }
+    fallback_planning_dir.to_path_buf()
+}
+
+pub(crate) fn reattach_checkpoint_worktree(
+    cp: &Checkpoint,
+    active_cwd: &mut PathBuf,
+) -> Option<String> {
+    let wt_path_str = cp.worktree_path.as_deref()?;
+    let wt_path = PathBuf::from(wt_path_str);
+    if wt_path.is_dir() {
+        *active_cwd = wt_path.clone();
+        let branch = cp
+            .worktree_branch
+            .as_deref()
+            .unwrap_or("(unknown branch)");
+        Some(format!(
+            "Re-attached session cwd to worktree `{branch}` ({})",
+            wt_path.display()
+        ))
+    } else {
+        Some(format!(
+            "Warning: checkpoint #{} references worktree `{wt_path_str}`, which no longer exists on disk; keeping cwd at {}.",
+            cp.id,
+            active_cwd.display()
+        ))
+    }
+}
+
 pub(crate) fn build_resume_prompt(cp: &Checkpoint, planning_dir: &Path) -> String {
-    let plan_path = planning_dir.join("task_plan.md");
-    let progress_path = planning_dir.join("progress.md");
+    let effective_planning_dir = planning_dir_for_checkpoint(cp, planning_dir);
+    let plan_path = effective_planning_dir.join("task_plan.md");
+    let progress_path = effective_planning_dir.join("progress.md");
 
     let plan_content = std::fs::read_to_string(&plan_path).unwrap_or_else(|_| {
         format!(
@@ -700,12 +737,23 @@ pub(crate) fn build_resume_prompt(cp: &Checkpoint, planning_dir: &Path) -> Strin
         })
         .unwrap_or_else(|| "(no progress log recorded yet)".to_string());
 
+    let worktree_block = match (cp.worktree_branch.as_deref(), cp.worktree_path.as_deref()) {
+        (Some(branch), Some(path)) if Path::new(path).is_dir() => format!(
+            "Worktree branch: {branch}\nWorktree path: {path} (active session cwd re-attached)\n"
+        ),
+        (Some(branch), Some(path)) => format!(
+            "Worktree branch: {branch}\nWorktree path: {path} (missing on disk; continuing in base cwd)\n"
+        ),
+        _ => String::new(),
+    };
+
     format!(
         "Resume interrupted multi-step task from crash-safe checkpoint.\n\n\
          Checkpoint ID: #{}\n\
          Task: {}\n\
          Last recorded step: {}\n\
-         Last updated: {}\n\n\
+         Last updated: {}\n\
+         {worktree_block}\n\
          --- {} ---\n\
          {}\n\n\
          --- {} (recent) ---\n\
@@ -731,14 +779,140 @@ pub(crate) fn format_checkpoints_list(memory_store: &MemoryStore) -> Result<Stri
     let lines = list
         .into_iter()
         .map(|cp| {
+            let wt_suffix = match cp.worktree_branch.as_deref() {
+                Some(branch) => format!(" | worktree={branch}"),
+                None => String::new(),
+            };
             format!(
-                "#{} [{}] {} | step={} | task={}",
+                "#{} [{}] {} | step={} | task={}{wt_suffix}",
                 cp.id, cp.status, cp.updated_at, cp.step, cp.task
             )
         })
         .collect::<Vec<_>>()
         .join("\n");
     Ok(lines)
+}
+
+pub(crate) fn handle_worktrees_command(base_cwd: &Path, active_cwd: &Path) -> String {
+    if !worktree::is_git_repo(base_cwd) {
+        return format!(
+            "Not a Git repository: `{}` (git worktree isolation is unavailable here).",
+            base_cwd.display()
+        );
+    }
+
+    let root = match worktree::repo_root(base_cwd) {
+        Ok(r) => r,
+        Err(e) => return format!("[worktrees error] {e}"),
+    };
+
+    match worktree::list_worktrees(&root) {
+        Ok(list) if list.is_empty() => "(no active zerohermes worktrees)".to_string(),
+        Ok(list) => {
+            let active_canon =
+                std::fs::canonicalize(active_cwd).unwrap_or_else(|_| active_cwd.to_path_buf());
+            list.into_iter()
+                .map(|wt| {
+                    let wt_canon =
+                        std::fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
+                    let marker = if wt_canon == active_canon {
+                        " [active]"
+                    } else {
+                        ""
+                    };
+                    format!("- {} | {}{}", wt.branch, wt.path.display(), marker)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Err(e) => format!("[worktrees error] {e}"),
+    }
+}
+
+pub(crate) fn parse_worktree_clean_args(input: &str) -> Result<(String, bool), String> {
+    let rest = input
+        .trim()
+        .strip_prefix("/worktree-clean")
+        .unwrap_or("")
+        .trim();
+    if rest.is_empty() {
+        return Err("Usage: /worktree-clean <path-or-branch> [--force]".to_string());
+    }
+
+    let mut force = false;
+    let mut targets = Vec::new();
+    for token in rest.split_whitespace() {
+        if token == "--force" || token == "-f" {
+            force = true;
+        } else {
+            targets.push(token);
+        }
+    }
+
+    if targets.len() != 1 {
+        return Err("Usage: /worktree-clean <path-or-branch> [--force]".to_string());
+    }
+
+    Ok((targets[0].to_string(), force))
+}
+
+pub(crate) fn handle_worktree_clean_command(
+    input: &str,
+    base_cwd: &Path,
+    active_cwd: &mut PathBuf,
+) -> String {
+    let (target, force) = match parse_worktree_clean_args(input) {
+        Ok(parsed) => parsed,
+        Err(usage) => return usage,
+    };
+
+    if !worktree::is_git_repo(base_cwd) {
+        return format!(
+            "Not a Git repository: `{}` (no git worktrees to clean).",
+            base_cwd.display()
+        );
+    }
+
+    let root = match worktree::repo_root(base_cwd) {
+        Ok(r) => r,
+        Err(e) => return format!("[worktree-clean error] {e}"),
+    };
+
+    let wt = match worktree::find_managed_worktree(&root, &target) {
+        Ok(Some(wt)) => wt,
+        Ok(None) => {
+            return format!(
+                "No active `zerohermes/` worktree matched `{target}`. Run `/worktrees` to list active worktrees."
+            );
+        }
+        Err(e) => return format!("[worktree-clean error] {e}"),
+    };
+
+    let wt_canon = std::fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
+    let active_canon =
+        std::fs::canonicalize(active_cwd.as_path()).unwrap_or_else(|_| active_cwd.clone());
+    let was_active = active_canon == wt_canon || active_canon.starts_with(&wt_canon);
+
+    match worktree::remove_worktree(&root, &wt.path, force) {
+        Ok(()) => {
+            if was_active {
+                *active_cwd = base_cwd.to_path_buf();
+                format!(
+                    "Removed worktree `{}` ({}). Switched active session cwd back to `{}`.",
+                    wt.branch,
+                    wt.path.display(),
+                    active_cwd.display()
+                )
+            } else {
+                format!(
+                    "Removed worktree `{}` ({}).",
+                    wt.branch,
+                    wt.path.display()
+                )
+            }
+        }
+        Err(e) => format!("[worktree-clean error] {e}"),
+    }
 }
 
 /// Lightweight observer interface shared by both interactive/one-shot CLI mode and ACP v1 stdio mode.
@@ -803,7 +977,7 @@ pub(crate) async fn run_agent_turn<B, O>(
     client: &B,
     messages: &mut Vec<ChatMessage>,
     tools_schema: &Value,
-    tool_ctx: &ToolContext<'_>,
+    tool_ctx: &mut ToolContext<'_>,
     user_input: &str,
     max_iterations: usize,
     session_telemetry: &mut SessionTelemetry,
@@ -1030,18 +1204,13 @@ async fn run() -> Result<(), String> {
     let client = LlmClient::from_config(&resolved.cfg, true)?;
     let memory_store = MemoryStore::open(&resolved.db_path)?;
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let planning_dir = cwd.join(DEFAULT_PLANNING_DIR);
+    let base_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut active_cwd = base_cwd.clone();
+    let planning_dir = base_cwd.join(DEFAULT_PLANNING_DIR);
 
     let tools_schema = tools::tool_definitions();
-    let tool_ctx = ToolContext {
-        memory: &memory_store,
-        skills_dir: &resolved.skills_dir,
-        planning_dir: &planning_dir,
-        cwd: &cwd,
-        max_output_lines: resolved.cfg.max_output_lines.max(1),
-        max_output_chars: resolved.cfg.max_output_chars.max(256),
-    };
+    let max_output_lines = resolved.cfg.max_output_lines.max(1);
+    let max_output_chars = resolved.cfg.max_output_chars.max(256);
 
     let system_prompt = build_fixed_system_prompt(
         &resolved.soul_path,
@@ -1053,11 +1222,19 @@ async fn run() -> Result<(), String> {
     let mut observer = CliTurnObserver;
 
     if let CliMode::OneShot(prompt) = mode {
+        let mut tool_ctx = ToolContext {
+            memory: &memory_store,
+            skills_dir: &resolved.skills_dir,
+            planning_dir: &planning_dir,
+            cwd: &mut active_cwd,
+            max_output_lines,
+            max_output_chars,
+        };
         run_agent_turn(
             &client,
             &mut messages,
             &tools_schema,
-            &tool_ctx,
+            &mut tool_ctx,
             &prompt,
             resolved.cfg.max_tool_iterations,
             &mut session_telemetry,
@@ -1069,7 +1246,7 @@ async fn run() -> Result<(), String> {
     }
 
     eprintln!(
-        "ZeroHermes v{} | model={} | max_output_lines={} | commands: /stats /resume /skills /checkpoints /reset /exit",
+        "ZeroHermes v{} | model={} | max_output_lines={} | commands: /stats /resume /skills /checkpoints /worktrees /worktree-clean /reset /exit",
         env!("CARGO_PKG_VERSION"),
         resolved.cfg.model,
         resolved.cfg.max_output_lines
@@ -1077,14 +1254,18 @@ async fn run() -> Result<(), String> {
 
     if let Ok(active_checkpoints) = memory_store.in_progress_checkpoints() {
         if !active_checkpoints.is_empty() {
-            let plan_path = planning_dir.join("task_plan.md");
             eprintln!(
                 "[recovery] Found {} in_progress checkpoint(s):",
                 active_checkpoints.len()
             );
             for cp in &active_checkpoints {
+                let plan_path = planning_dir_for_checkpoint(cp, &planning_dir).join("task_plan.md");
+                let wt_note = match cp.worktree_branch.as_deref() {
+                    Some(b) => format!(" | worktree: {b}"),
+                    None => String::new(),
+                };
                 eprintln!(
-                    "  - #{}: `{}` | last step: {} | plan: {}",
+                    "  - #{}: `{}` | last step: {} | plan: {}{wt_note}",
                     cp.id,
                     cp.task,
                     cp.step,
@@ -1122,23 +1303,43 @@ async fn run() -> Result<(), String> {
             continue;
         }
 
+        if input == "/worktree-clean" || input.starts_with("/worktree-clean ") {
+            let rendered = handle_worktree_clean_command(input, &base_cwd, &mut active_cwd);
+            println!("{rendered}");
+            continue;
+        }
+
         match input {
             "/exit" | "/quit" => break,
             "/stats" => {
                 println!("{}", session_telemetry.format_stats());
             }
+            "/worktrees" => {
+                println!("{}", handle_worktrees_command(&base_cwd, &active_cwd));
+            }
             "/resume" => match memory_store.latest_in_progress_checkpoint() {
                 Ok(Some(cp)) => {
+                    if let Some(note) = reattach_checkpoint_worktree(&cp, &mut active_cwd) {
+                        eprintln!("[resume] {note}");
+                    }
                     let resume_prompt = build_resume_prompt(&cp, &planning_dir);
                     eprintln!(
                         "[resume] Loading checkpoint #{}: `{}` (last step: {}) into user turn...",
                         cp.id, cp.task, cp.step
                     );
+                    let mut tool_ctx = ToolContext {
+                        memory: &memory_store,
+                        skills_dir: &resolved.skills_dir,
+                        planning_dir: &planning_dir,
+                        cwd: &mut active_cwd,
+                        max_output_lines,
+                        max_output_chars,
+                    };
                     if let Err(err) = run_agent_turn(
                         &client,
                         &mut messages,
                         &tools_schema,
-                        &tool_ctx,
+                        &mut tool_ctx,
                         &resume_prompt,
                         resolved.cfg.max_tool_iterations,
                         &mut session_telemetry,
@@ -1161,6 +1362,7 @@ async fn run() -> Result<(), String> {
                 );
                 messages.clear();
                 messages.push(system_chat_message(fresh_prefix));
+                active_cwd = base_cwd.clone();
                 eprintln!("[reset] conversation cleared and fixed system prompt rebuilt.");
             }
             "/skills" => {
@@ -1175,11 +1377,19 @@ async fn run() -> Result<(), String> {
                 Err(e) => eprintln!("[checkpoints error] {e}"),
             },
             _ => {
+                let mut tool_ctx = ToolContext {
+                    memory: &memory_store,
+                    skills_dir: &resolved.skills_dir,
+                    planning_dir: &planning_dir,
+                    cwd: &mut active_cwd,
+                    max_output_lines,
+                    max_output_chars,
+                };
                 if let Err(err) = run_agent_turn(
                     &client,
                     &mut messages,
                     &tools_schema,
-                    &tool_ctx,
+                    &mut tool_ctx,
                     input,
                     resolved.cfg.max_tool_iterations,
                     &mut session_telemetry,
@@ -1399,6 +1609,8 @@ mod tests {
             status: "in_progress".to_string(),
             step: "Step 1 complete".to_string(),
             updated_at: "2026-12-12T03:45:00Z".to_string(),
+            worktree_path: None,
+            worktree_branch: None,
         };
         let prompt = build_resume_prompt(&cp, &planning_dir);
         assert!(prompt.contains("Checkpoint ID: #7"));
@@ -1407,5 +1619,39 @@ mod tests {
         assert!(prompt.contains("- [ ] Step 2"));
 
         let _ = std::fs::remove_dir_all(&planning_dir);
+    }
+
+    #[test]
+    fn worktree_cli_commands_parse_and_degrade_gracefully_outside_git() {
+        assert_eq!(
+            parse_worktree_clean_args("/worktree-clean zerohermes/foo-1234"),
+            Ok(("zerohermes/foo-1234".to_string(), false))
+        );
+        assert_eq!(
+            parse_worktree_clean_args("/worktree-clean zerohermes/foo-1234 --force"),
+            Ok(("zerohermes/foo-1234".to_string(), true))
+        );
+        assert_eq!(
+            parse_worktree_clean_args("/worktree-clean --force /tmp/wt"),
+            Ok(("/tmp/wt".to_string(), true))
+        );
+        assert!(parse_worktree_clean_args("/worktree-clean").is_err());
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let non_git = std::env::temp_dir().join(format!("zerohermes_cli_nongit_{nanos}"));
+        std::fs::create_dir_all(&non_git).expect("mkdir");
+
+        let list_msg = handle_worktrees_command(&non_git, &non_git);
+        assert!(list_msg.contains("Not a Git repository"));
+
+        let mut active = non_git.clone();
+        let clean_msg =
+            handle_worktree_clean_command("/worktree-clean zerohermes/x", &non_git, &mut active);
+        assert!(clean_msg.contains("Not a Git repository"));
+
+        let _ = std::fs::remove_dir_all(&non_git);
     }
 }

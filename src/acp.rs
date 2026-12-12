@@ -3,6 +3,7 @@ use crate::skills;
 use crate::tools::{self, ToolContext};
 use crate::{
     build_fixed_system_prompt, build_resume_prompt, first_line_preview, format_checkpoints_list,
+    handle_worktree_clean_command, handle_worktrees_command, reattach_checkpoint_worktree,
     run_agent_turn, system_chat_message, ChatBackend, ChatMessage, ResolvedConfig,
     SessionTelemetry, TurnObserver, TurnOutcome, DEFAULT_PLANNING_DIR,
 };
@@ -50,6 +51,7 @@ impl AcpRuntime {
 
 struct SessionState {
     id: String,
+    base_cwd: PathBuf,
     cwd: PathBuf,
     planning_dir: PathBuf,
     messages: Vec<ChatMessage>,
@@ -267,6 +269,7 @@ fn handle_session_new(
 
     let state = SessionState {
         id: session_id.clone(),
+        base_cwd: cwd.clone(),
         cwd,
         planning_dir,
         messages: vec![system_chat_message(system_prompt)],
@@ -410,10 +413,30 @@ async fn process_prompt_job(
         return;
     }
 
+    if trimmed == "/worktree-clean" || trimmed.starts_with("/worktree-clean ") {
+        let rendered =
+            handle_worktree_clean_command(trimmed, &session.base_cwd, &mut session.cwd);
+        let _ = out_tx.send(agent_message_chunk(&session.id, &rendered));
+        let _ = out_tx.send(jsonrpc_result(
+            job.request_id,
+            json!({ "stopReason": "end_turn" }),
+        ));
+        return;
+    }
+
     match trimmed {
         "/stats" => {
             let stats = session.telemetry.format_stats();
             let _ = out_tx.send(agent_message_chunk(&session.id, &stats));
+            let _ = out_tx.send(jsonrpc_result(
+                job.request_id,
+                json!({ "stopReason": "end_turn" }),
+            ));
+            return;
+        }
+        "/worktrees" => {
+            let rendered = handle_worktrees_command(&session.base_cwd, &session.cwd);
+            let _ = out_tx.send(agent_message_chunk(&session.id, &rendered));
             let _ = out_tx.send(jsonrpc_result(
                 job.request_id,
                 json!({ "stopReason": "end_turn" }),
@@ -459,6 +482,7 @@ async fn process_prompt_job(
             );
             session.messages.clear();
             session.messages.push(system_chat_message(fresh_prefix));
+            session.cwd = session.base_cwd.clone();
             let _ = out_tx.send(agent_message_chunk(
                 &session.id,
                 "Conversation cleared and fixed system prompt rebuilt.",
@@ -471,6 +495,9 @@ async fn process_prompt_job(
         }
         "/resume" => match runtime.memory_store.latest_in_progress_checkpoint() {
             Ok(Some(cp)) => {
+                if let Some(note) = reattach_checkpoint_worktree(&cp, &mut session.cwd) {
+                    eprintln!("[acp] {note}");
+                }
                 let resume_prompt = build_resume_prompt(&cp, &session.planning_dir);
                 run_prompt_with_engine(
                     runtime,
@@ -528,11 +555,11 @@ async fn run_prompt_with_engine(
     cancel_rx: &mut watch::Receiver<bool>,
     out_tx: &mpsc::UnboundedSender<Value>,
 ) {
-    let tool_ctx = ToolContext {
+    let mut tool_ctx = ToolContext {
         memory: &runtime.memory_store,
         skills_dir: &runtime.resolved.skills_dir,
         planning_dir: &session.planning_dir,
-        cwd: &session.cwd,
+        cwd: &mut session.cwd,
         max_output_lines: runtime.resolved.cfg.max_output_lines.max(1),
         max_output_chars: runtime.resolved.cfg.max_output_chars.max(256),
     };
@@ -543,7 +570,7 @@ async fn run_prompt_with_engine(
         runtime.client.as_ref(),
         &mut session.messages,
         &runtime.tools_schema,
-        &tool_ctx,
+        &mut tool_ctx,
         prompt_text,
         runtime.resolved.cfg.max_tool_iterations,
         &mut session.telemetry,
@@ -807,8 +834,16 @@ fn available_commands_update(session_id: &str) -> Value {
                         "description": "Show recent crash-safe task checkpoints"
                     },
                     {
+                        "name": "worktrees",
+                        "description": "List active zerohermes git worktrees with branch name and path"
+                    },
+                    {
+                        "name": "worktree-clean",
+                        "description": "Safely remove a finished or discarded zerohermes worktree (/worktree-clean <path-or-branch> [--force])"
+                    },
+                    {
                         "name": "resume",
-                        "description": "Resume the latest in_progress checkpoint without mutating the system prompt"
+                        "description": "Resume the latest in_progress checkpoint (and re-attach its worktree if present) without mutating the system prompt"
                     },
                     {
                         "name": "reset",
@@ -1037,7 +1072,7 @@ mod tests {
         assert_eq!(init_resp["id"], 1);
         assert_eq!(init_resp["result"]["protocolVersion"], 1);
         assert_eq!(init_resp["result"]["agentInfo"]["name"], "zerohermes");
-        assert_eq!(init_resp["result"]["agentInfo"]["version"], "0.3.0");
+        assert_eq!(init_resp["result"]["agentInfo"]["version"], "0.4.0");
         assert!(init_resp["result"]["agentCapabilities"]["promptCapabilities"].is_object());
 
         line.clear();
@@ -1067,7 +1102,15 @@ mod tests {
             .collect();
         assert_eq!(
             advertised,
-            vec!["stats", "skills", "checkpoints", "resume", "reset"]
+            vec![
+                "stats",
+                "skills",
+                "checkpoints",
+                "worktrees",
+                "worktree-clean",
+                "resume",
+                "reset"
+            ]
         );
 
         // Send /stats, /skills, and an unsupported method (must return -32601 without crashing)
@@ -1435,5 +1478,242 @@ mod tests {
         assert_eq!(frames[2]["error"]["code"], JSONRPC_METHOD_NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn acp_resume_reattaches_persisted_worktree_and_worktree_commands_work() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base_tmp = std::env::temp_dir().join(format!(
+            "zerohermes_acp_wt_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let repo = base_tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@zerohermes.local"]);
+        git(&["config", "user.name", "ZeroHermes Test"]);
+        std::fs::write(repo.join("marker.txt"), "main tree\n").unwrap();
+        git(&["add", "marker.txt"]);
+        git(&["commit", "-m", "init"]);
+
+        // Create a worktree and persist an in_progress checkpoint in state.db
+        let wt = crate::worktree::create_worktree(&repo, "Resume Feature").expect("create wt");
+        std::fs::write(wt.path.join("marker.txt"), "worktree tree\n").unwrap();
+        let wt_plan_dir = crate::worktree::planning_dir_for_worktree(&wt.path);
+        std::fs::create_dir_all(&wt_plan_dir).unwrap();
+        std::fs::write(
+            wt_plan_dir.join("task_plan.md"),
+            "# Task Plan\n- [ ] Finish feature\n",
+        )
+        .unwrap();
+
+        let db_path = base_tmp.join("state.db");
+        {
+            let store = MemoryStore::open(&db_path).expect("open db");
+            store
+                .create_checkpoint_with_worktree(
+                    "Resume Feature",
+                    "step 1 done",
+                    Some(&wt.path.to_string_lossy()),
+                    Some(&wt.branch),
+                )
+                .expect("insert checkpoint");
+        }
+
+        // Mock backend: on /resume, calls read_file("marker.txt") to verify cwd was re-attached to worktree
+        let mock = Arc::new(MockBackend::new(vec![
+            (
+                ChatMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call_resume_read".to_string(),
+                        call_type: "function".to_string(),
+                        function: FunctionCall {
+                            name: "read_file".to_string(),
+                            arguments: r#"{"path":"marker.txt"}"#.to_string(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                    name: None,
+                },
+                None,
+            ),
+            (
+                ChatMessage {
+                    role: "assistant".to_string(),
+                    content: Some("Resumed inside isolated worktree.".to_string()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                },
+                None,
+            ),
+        ]));
+
+        let skills_dir = base_tmp.join("skills");
+        let soul_path = base_tmp.join("SOUL.md");
+        let memory_path = base_tmp.join("MEMORY.md");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::write(&soul_path, "Test soul").unwrap();
+        std::fs::write(&memory_path, "Test memory").unwrap();
+        let cfg = Config {
+            api_url: "http://127.0.0.1:0/v1".to_string(),
+            api_key_env: String::new(),
+            model: "test-model".to_string(),
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            max_tool_iterations: 8,
+            db_path: db_path.to_string_lossy().to_string(),
+            skills_dir: skills_dir.to_string_lossy().to_string(),
+            soul_path: soul_path.to_string_lossy().to_string(),
+            memory_path: memory_path.to_string_lossy().to_string(),
+        };
+        let resolved = ResolvedConfig {
+            cfg,
+            db_path: db_path.clone(),
+            skills_dir,
+            soul_path,
+            memory_path,
+        };
+        let reopened_store = Arc::new(MemoryStore::open(&db_path).expect("reopen db"));
+        let runtime = Arc::new(AcpRuntime::new(resolved, mock, reopened_store));
+
+        let (mut client_in, server_in) = tokio::io::duplex(32 * 1024);
+        let (server_out, mut client_out) = tokio::io::duplex(32 * 1024);
+        let server_task = tokio::spawn({
+            let rt = Arc::clone(&runtime);
+            async move {
+                run_acp_server(rt, BufReader::new(server_in), server_out)
+                    .await
+                    .map(|_| ())
+            }
+        });
+
+        let new_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": repo.to_string_lossy() }
+        });
+        client_in
+            .write_all(format!("{new_req}\n").as_bytes())
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+
+        let mut out_reader = BufReader::new(&mut client_out);
+        let mut line = String::new();
+        out_reader.read_line(&mut line).await.unwrap();
+        let new_resp: Value = serde_json::from_str(line.trim()).unwrap();
+        let session_id = new_resp["result"]["sessionId"].as_str().unwrap().to_string();
+        line.clear();
+        out_reader.read_line(&mut line).await.unwrap(); // available_commands_update
+
+        // 1. /resume -> re-attaches cwd to worktree and reads "worktree tree" instead of "main tree"
+        // 2. /worktrees -> lists active worktree with [active] marker
+        // 3. /worktree-clean <branch> -> refuses dirty worktree
+        // 4. /worktree-clean <branch> --force -> removes dirty worktree cleanly
+        let reqs = [
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+                "params": { "sessionId": session_id, "prompt": [{"type": "text", "text": "/resume"}] }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                "params": { "sessionId": session_id, "prompt": [{"type": "text", "text": "/worktrees"}] }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                "params": { "sessionId": session_id, "prompt": [{"type": "text", "text": format!("/worktree-clean {}", wt.branch)}] }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+                "params": { "sessionId": session_id, "prompt": [{"type": "text", "text": format!("/worktree-clean {} --force", wt.branch)}] }
+            }),
+        ];
+        for r in reqs {
+            client_in
+                .write_all(format!("{r}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        client_in.flush().await.unwrap();
+        drop(client_in);
+
+        let mut output_bytes = Vec::new();
+        out_reader.read_to_end(&mut output_bytes).await.unwrap();
+        server_task.await.unwrap().expect("server ok");
+
+        let frames = parse_strict_ndjson(&output_bytes);
+
+        // Tool read_file during /resume MUST have read from worktree ("worktree tree"), not main repo ("main tree")
+        assert!(frames.iter().any(|f| {
+            f["method"] == "session/update"
+                && f["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                && f["params"]["update"]["toolCallId"] == "call_resume_read"
+                && f["params"]["update"]["content"][0]["content"]["text"]
+                    .as_str()
+                    .map(|t| t.contains("worktree tree"))
+                    .unwrap_or(false)
+        }));
+
+        // /worktrees output lists the branch and marks it [active]
+        assert!(frames.iter().any(|f| {
+            f["method"] == "session/update"
+                && f["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                && f["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .map(|t| t.contains(&wt.branch) && t.contains("[active]"))
+                    .unwrap_or(false)
+        }));
+
+        // /worktree-clean without --force refused dirty worktree
+        assert!(frames.iter().any(|f| {
+            f["method"] == "session/update"
+                && f["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                && f["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .map(|t| t.contains("--force"))
+                    .unwrap_or(false)
+        }));
+
+        // /worktree-clean --force removed the worktree and switched cwd back
+        assert!(frames.iter().any(|f| {
+            f["method"] == "session/update"
+                && f["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                && f["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .map(|t| t.contains("Removed worktree") && t.contains("Switched active session cwd back"))
+                    .unwrap_or(false)
+        }));
+        assert!(!wt.path.exists());
+
+        // Main repo still untouched
+        assert_eq!(
+            std::fs::read_to_string(repo.join("marker.txt")).unwrap(),
+            "main tree\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

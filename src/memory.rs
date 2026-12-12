@@ -19,6 +19,8 @@ pub struct Checkpoint {
     pub status: String,
     pub step: String,
     pub updated_at: String,
+    pub worktree_path: Option<String>,
+    pub worktree_branch: Option<String>,
 }
 
 #[cfg(test)]
@@ -93,7 +95,9 @@ impl MemoryStore {
                  task TEXT NOT NULL,
                  status TEXT NOT NULL,
                  step TEXT NOT NULL,
-                 updated_at TEXT NOT NULL
+                 updated_at TEXT NOT NULL,
+                 worktree_path TEXT,
+                 worktree_branch TEXT
              );
 
              CREATE TABLE IF NOT EXISTS skill_usage (
@@ -104,9 +108,33 @@ impl MemoryStore {
         )
         .map_err(|e| format!("failed to initialize SQLite schema: {e}"))?;
 
+        Self::migrate_checkpoints_schema(&conn)?;
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn migrate_checkpoints_schema(conn: &Connection) -> Result<(), String> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(checkpoints)")
+            .map_err(|e| format!("failed to inspect checkpoints schema: {e}"))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("failed to read checkpoints schema info: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to decode checkpoints column info: {e}"))?;
+
+        if !cols.iter().any(|c| c == "worktree_path") {
+            conn.execute("ALTER TABLE checkpoints ADD COLUMN worktree_path TEXT", [])
+                .map_err(|e| format!("failed to migrate checkpoints.worktree_path: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "worktree_branch") {
+            conn.execute("ALTER TABLE checkpoints ADD COLUMN worktree_branch TEXT", [])
+                .map_err(|e| format!("failed to migrate checkpoints.worktree_branch: {e}"))?;
+        }
+
+        Ok(())
     }
 
     pub fn current_utc_timestamp(&self) -> Result<String, String> {
@@ -172,7 +200,18 @@ impl MemoryStore {
         Ok(results)
     }
 
+    #[cfg(test)]
     pub fn create_checkpoint(&self, task: &str, step: &str) -> Result<i64, String> {
+        self.create_checkpoint_with_worktree(task, step, None, None)
+    }
+
+    pub fn create_checkpoint_with_worktree(
+        &self,
+        task: &str,
+        step: &str,
+        worktree_path: Option<&str>,
+        worktree_branch: Option<&str>,
+    ) -> Result<i64, String> {
         let task = task.trim();
         let step = step.trim();
         if task.is_empty() {
@@ -186,13 +225,47 @@ impl MemoryStore {
             .map_err(|_| "memory database lock poisoned".to_string())?;
 
         conn.execute(
-            "INSERT INTO checkpoints (task, status, step, updated_at)
-             VALUES (?1, 'in_progress', ?2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
-            params![truncate_summary(task, 240), truncate_summary(step_val, 160)],
+            "INSERT INTO checkpoints (task, status, step, updated_at, worktree_path, worktree_branch)
+             VALUES (?1, 'in_progress', ?2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?3, ?4)",
+            params![
+                truncate_summary(task, 240),
+                truncate_summary(step_val, 160),
+                worktree_path,
+                worktree_branch,
+            ],
         )
         .map_err(|e| format!("failed to create checkpoint: {e}"))?;
 
         Ok(conn.last_insert_rowid())
+    }
+
+    pub fn get_checkpoint(&self, id: i64) -> Result<Option<Checkpoint>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "memory database lock poisoned".to_string())?;
+
+        conn.query_row(
+            "SELECT id, task, status, step, updated_at, worktree_path, worktree_branch
+             FROM checkpoints
+             WHERE id = ?1",
+            params![id],
+            Self::decode_checkpoint_row,
+        )
+        .optional()
+        .map_err(|e| format!("failed to query checkpoint #{id}: {e}"))
+    }
+
+    fn decode_checkpoint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Checkpoint> {
+        Ok(Checkpoint {
+            id: row.get(0)?,
+            task: row.get(1)?,
+            status: row.get(2)?,
+            step: row.get(3)?,
+            updated_at: row.get(4)?,
+            worktree_path: row.get(5)?,
+            worktree_branch: row.get(6)?,
+        })
     }
 
     pub fn update_checkpoint(&self, id: i64, status: &str, step: &str) -> Result<(), String> {
@@ -236,7 +309,7 @@ impl MemoryStore {
 
         let mut stmt = conn
             .prepare(
-                "SELECT id, task, status, step, updated_at
+                "SELECT id, task, status, step, updated_at, worktree_path, worktree_branch
                  FROM checkpoints
                  WHERE status = 'in_progress'
                  ORDER BY id DESC",
@@ -244,15 +317,7 @@ impl MemoryStore {
             .map_err(|e| format!("failed to prepare in_progress checkpoint query: {e}"))?;
 
         let rows = stmt
-            .query_map([], |row| {
-                Ok(Checkpoint {
-                    id: row.get(0)?,
-                    task: row.get(1)?,
-                    status: row.get(2)?,
-                    step: row.get(3)?,
-                    updated_at: row.get(4)?,
-                })
-            })
+            .query_map([], Self::decode_checkpoint_row)
             .map_err(|e| format!("failed to query in_progress checkpoints: {e}"))?;
 
         let mut items = Vec::new();
@@ -269,21 +334,13 @@ impl MemoryStore {
             .map_err(|_| "memory database lock poisoned".to_string())?;
 
         conn.query_row(
-            "SELECT id, task, status, step, updated_at
+            "SELECT id, task, status, step, updated_at, worktree_path, worktree_branch
              FROM checkpoints
              WHERE status = 'in_progress'
              ORDER BY id DESC
              LIMIT 1",
             [],
-            |row| {
-                Ok(Checkpoint {
-                    id: row.get(0)?,
-                    task: row.get(1)?,
-                    status: row.get(2)?,
-                    step: row.get(3)?,
-                    updated_at: row.get(4)?,
-                })
-            },
+            Self::decode_checkpoint_row,
         )
         .optional()
         .map_err(|e| format!("failed to query latest in_progress checkpoint: {e}"))
@@ -298,7 +355,7 @@ impl MemoryStore {
 
         let mut stmt = conn
             .prepare(
-                "SELECT id, task, status, step, updated_at
+                "SELECT id, task, status, step, updated_at, worktree_path, worktree_branch
                  FROM checkpoints
                  ORDER BY id DESC
                  LIMIT ?1",
@@ -306,15 +363,7 @@ impl MemoryStore {
             .map_err(|e| format!("failed to prepare checkpoint query: {e}"))?;
 
         let rows = stmt
-            .query_map(params![limit], |row| {
-                Ok(Checkpoint {
-                    id: row.get(0)?,
-                    task: row.get(1)?,
-                    status: row.get(2)?,
-                    step: row.get(3)?,
-                    updated_at: row.get(4)?,
-                })
-            })
+            .query_map(params![limit], Self::decode_checkpoint_row)
             .map_err(|e| format!("failed to query checkpoints: {e}"))?;
 
         let mut items = Vec::new();
@@ -565,5 +614,64 @@ mod tests {
         assert!(capped.contains("line 60"));
         assert!(!capped.contains("line 61"));
         assert!(capped.contains("truncated to 60 lines"));
+    }
+
+    #[test]
+    fn legacy_checkpoints_table_migrates_cleanly_with_worktree_columns() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("zerohermes_legacy_migrate_{nanos}.db"));
+
+        // Create a pre-v0.4 database without worktree_path / worktree_branch columns
+        {
+            let conn = Connection::open(&db_path).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE checkpoints (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    step TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO checkpoints (task, status, step, updated_at)
+                VALUES ('legacy task', 'in_progress', 'step 1', '2026-12-12T00:00:00Z');",
+            )
+            .expect("seed legacy db");
+        }
+
+        // Open with MemoryStore -> must migrate cleanly and preserve existing rows
+        let store = MemoryStore::open(&db_path).expect("open & migrate");
+        let existing = store
+            .latest_in_progress_checkpoint()
+            .expect("query migrated")
+            .expect("legacy row preserved");
+        assert_eq!(existing.task, "legacy task");
+        assert_eq!(existing.worktree_path, None);
+        assert_eq!(existing.worktree_branch, None);
+
+        // Insert new row with worktree metadata
+        let id = store
+            .create_checkpoint_with_worktree(
+                "isolated task",
+                "initialized",
+                Some("/tmp/zerohermes-worktrees/repo-1234abcd"),
+                Some("zerohermes/isolated-task-1234abcd"),
+            )
+            .expect("create worktree checkpoint");
+        let fetched = store.get_checkpoint(id).expect("get").expect("present");
+        assert_eq!(
+            fetched.worktree_path.as_deref(),
+            Some("/tmp/zerohermes-worktrees/repo-1234abcd")
+        );
+        assert_eq!(
+            fetched.worktree_branch.as_deref(),
+            Some("zerohermes/isolated-task-1234abcd")
+        );
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     }
 }
