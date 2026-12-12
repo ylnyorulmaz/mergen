@@ -1,4 +1,5 @@
 use crate::memory::MemoryStore;
+use crate::playbooks;
 use crate::skills;
 use crate::tools::{self, ToolContext};
 use crate::{
@@ -265,6 +266,8 @@ fn handle_session_new(
         &runtime.resolved.soul_path,
         &runtime.resolved.memory_path,
         &runtime.resolved.skills_dir,
+        &cwd,
+        runtime.resolved.home_dir.as_deref(),
     );
 
     let state = SessionState {
@@ -402,10 +405,7 @@ async fn process_prompt_job(
 
     let trimmed = job.user_text.trim();
     if trimmed.is_empty() {
-        let _ = out_tx.send(agent_message_chunk(
-            &session.id,
-            "(empty prompt received)",
-        ));
+        let _ = out_tx.send(agent_message_chunk(&session.id, "(empty prompt received)"));
         let _ = out_tx.send(jsonrpc_result(
             job.request_id,
             json!({ "stopReason": "end_turn" }),
@@ -414,8 +414,7 @@ async fn process_prompt_job(
     }
 
     if trimmed == "/worktree-clean" || trimmed.starts_with("/worktree-clean ") {
-        let rendered =
-            handle_worktree_clean_command(trimmed, &session.base_cwd, &mut session.cwd);
+        let rendered = handle_worktree_clean_command(trimmed, &session.base_cwd, &mut session.cwd);
         let _ = out_tx.send(agent_message_chunk(&session.id, &rendered));
         let _ = out_tx.send(jsonrpc_result(
             job.request_id,
@@ -448,14 +447,17 @@ async fn process_prompt_job(
                 .memory_store
                 .get_skill_usage_counts()
                 .unwrap_or_default();
-            let rendered = match skills::format_skills_with_usage(
-                &runtime.resolved.skills_dir,
-                &counts,
-            ) {
-                Ok(text) => text,
-                Err(e) => format!("[skills error] {e}"),
-            };
+            let rendered =
+                match skills::format_skills_with_usage(&runtime.resolved.skills_dir, &counts) {
+                    Ok(text) => text,
+                    Err(e) => format!("[skills error] {e}"),
+                };
+            let playbooks = playbooks::format_playbooks_list(
+                &session.base_cwd,
+                runtime.resolved.home_dir.as_deref(),
+            );
             let _ = out_tx.send(agent_message_chunk(&session.id, &rendered));
+            let _ = out_tx.send(agent_message_chunk(&session.id, &playbooks));
             let _ = out_tx.send(jsonrpc_result(
                 job.request_id,
                 json!({ "stopReason": "end_turn" }),
@@ -479,6 +481,8 @@ async fn process_prompt_job(
                 &runtime.resolved.soul_path,
                 &runtime.resolved.memory_path,
                 &runtime.resolved.skills_dir,
+                &session.base_cwd,
+                runtime.resolved.home_dir.as_deref(),
             );
             session.messages.clear();
             session.messages.push(system_chat_message(fresh_prefix));
@@ -562,6 +566,8 @@ async fn run_prompt_with_engine(
         cwd: &mut session.cwd,
         max_output_lines: runtime.resolved.cfg.max_output_lines.max(1),
         max_output_chars: runtime.resolved.cfg.max_output_chars.max(256),
+        workspace_root: &session.base_cwd,
+        home_dir: runtime.resolved.home_dir.as_deref(),
     };
 
     let mut observer = AcpTurnObserver::new(session.id.clone(), out_tx.clone());
@@ -576,6 +582,7 @@ async fn run_prompt_with_engine(
         &mut session.telemetry,
         &mut observer,
         Some(cancel_rx),
+        Some(&session.id),
     )
     .await
     {
@@ -619,7 +626,9 @@ impl AcpTurnObserver {
     fn flush_pending(&mut self) {
         if let Some(msg) = self.pending_message.take() {
             if !msg.is_empty() {
-                let _ = self.out_tx.send(agent_message_chunk(&self.session_id, &msg));
+                let _ = self
+                    .out_tx
+                    .send(agent_message_chunk(&self.session_id, &msg));
             }
         }
     }
@@ -827,7 +836,7 @@ fn available_commands_update(session_id: &str) -> Value {
                     },
                     {
                         "name": "skills",
-                        "description": "List indexed skills alongside usage counts"
+                        "description": "List indexed skills alongside usage counts and locally loaded SKILL.md playbooks with their source paths"
                     },
                     {
                         "name": "checkpoints",
@@ -923,6 +932,7 @@ mod tests {
             &'a self,
             _messages: &'a [ChatMessage],
             _tools_schema: &'a Value,
+            _session_id: Option<&'a str>,
         ) -> ChatFuture<'a> {
             let delay = self.delay_ms;
             let next = self
@@ -970,6 +980,7 @@ mod tests {
             skills_dir,
             soul_path,
             memory_path,
+            home_dir: Some(tmp_root.join("home")),
         };
         let store = Arc::new(MemoryStore::open_in_memory().expect("in-memory store"));
         Arc::new(AcpRuntime::new(resolved, backend, store))
@@ -977,10 +988,7 @@ mod tests {
 
     fn parse_strict_ndjson(raw: &[u8]) -> Vec<Value> {
         let text = std::str::from_utf8(raw).expect("ACP output must be valid UTF-8");
-        assert!(
-            !text.is_empty(),
-            "ACP output stream must not be empty"
-        );
+        assert!(!text.is_empty(), "ACP output stream must not be empty");
         assert!(
             text.ends_with('\n'),
             "ACP output stream must be newline-delimited"
@@ -1072,7 +1080,10 @@ mod tests {
         assert_eq!(init_resp["id"], 1);
         assert_eq!(init_resp["result"]["protocolVersion"], 1);
         assert_eq!(init_resp["result"]["agentInfo"]["name"], "mergen");
-        assert_eq!(init_resp["result"]["agentInfo"]["version"], "0.4.0");
+        assert_eq!(
+            init_resp["result"]["agentInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
         assert!(init_resp["result"]["agentCapabilities"]["promptCapabilities"].is_object());
 
         line.clear();
@@ -1201,6 +1212,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn acp_skills_command_lists_local_playbooks_with_source_paths() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!("mergen_acp_skills_test_{nanos}"));
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let project_dir = tmp_root.join(".mergen/skills/code-review");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("SKILL.md"),
+            "---\nname: code-review\ndescription: Review Rust code for correctness\n---\n\n# Steps\n",
+        )
+        .unwrap();
+
+        let runtime = build_test_runtime(&tmp_root, Arc::new(MockBackend::new(vec![])));
+
+        let (mut client_in, server_in) = tokio::io::duplex(16 * 1024);
+        let (server_out, mut client_out) = tokio::io::duplex(16 * 1024);
+
+        let server_task = tokio::spawn({
+            let rt = Arc::clone(&runtime);
+            async move {
+                run_acp_server(rt, BufReader::new(server_in), server_out)
+                    .await
+                    .map(|_| ())
+            }
+        });
+
+        let new_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": tmp_root.to_string_lossy() }
+        });
+        client_in
+            .write_all(format!("{new_req}\n").as_bytes())
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+
+        let mut out_reader = BufReader::new(&mut client_out);
+        let mut line = String::new();
+
+        // session/new response
+        out_reader.read_line(&mut line).await.unwrap();
+        let new_resp: Value = serde_json::from_str(line.trim()).unwrap();
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .expect("sessionId returned")
+            .to_string();
+
+        // available_commands_update must advertise the `skills` command
+        line.clear();
+        out_reader.read_line(&mut line).await.unwrap();
+        let cmd_notif: Value = serde_json::from_str(line.trim()).unwrap();
+        let advertised: Vec<&str> = cmd_notif["params"]["update"]["availableCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        assert!(
+            advertised.contains(&"skills"),
+            "ACP must advertise the `skills` command, got: {advertised:?}"
+        );
+
+        let skills_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "/skills"}]
+            }
+        });
+        client_in
+            .write_all(format!("{skills_req}\n").as_bytes())
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+        drop(client_in);
+
+        let mut remaining_bytes = Vec::new();
+        out_reader.read_to_end(&mut remaining_bytes).await.unwrap();
+        server_task.await.unwrap().expect("server exited cleanly");
+
+        let frames = parse_strict_ndjson(&remaining_bytes);
+
+        // The playbook listing must include the name, scope and on-disk source path.
+        assert!(
+            frames.iter().any(|f| {
+                f["method"] == "session/update"
+                    && f["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                    && f["params"]["update"]["content"]["text"]
+                        .as_str()
+                        .map(|t| {
+                            t.contains("code-review (project)")
+                                && t.contains("Review Rust code for correctness")
+                                && t.contains("SKILL.md")
+                        })
+                        .unwrap_or(false)
+            }),
+            "playbook listing missing from /skills output"
+        );
+
+        assert!(frames
+            .iter()
+            .any(|f| f["id"] == 2 && f["result"]["stopReason"] == "end_turn"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
     async fn acp_prompt_emits_tool_call_updates_telemetry_and_strict_json_only() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1282,7 +1408,10 @@ mod tests {
         let mut line = String::new();
         out_reader.read_line(&mut line).await.unwrap();
         let new_resp: Value = serde_json::from_str(line.trim()).unwrap();
-        let session_id = new_resp["result"]["sessionId"].as_str().unwrap().to_string();
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
         // consume available_commands_update
         line.clear();
         out_reader.read_line(&mut line).await.unwrap();
@@ -1402,7 +1531,10 @@ mod tests {
         let mut line = String::new();
         out_reader.read_line(&mut line).await.unwrap();
         let new_resp: Value = serde_json::from_str(line.trim()).unwrap();
-        let session_id = new_resp["result"]["sessionId"].as_str().unwrap().to_string();
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
         line.clear();
         out_reader.read_line(&mut line).await.unwrap(); // available_commands_update
 
@@ -1594,6 +1726,7 @@ mod tests {
             skills_dir,
             soul_path,
             memory_path,
+            home_dir: None,
         };
         let reopened_store = Arc::new(MemoryStore::open(&db_path).expect("reopen db"));
         let runtime = Arc::new(AcpRuntime::new(resolved, mock, reopened_store));
@@ -1625,7 +1758,10 @@ mod tests {
         let mut line = String::new();
         out_reader.read_line(&mut line).await.unwrap();
         let new_resp: Value = serde_json::from_str(line.trim()).unwrap();
-        let session_id = new_resp["result"]["sessionId"].as_str().unwrap().to_string();
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
         line.clear();
         out_reader.read_line(&mut line).await.unwrap(); // available_commands_update
 
@@ -1703,7 +1839,10 @@ mod tests {
                 && f["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
                 && f["params"]["update"]["content"]["text"]
                     .as_str()
-                    .map(|t| t.contains("Removed worktree") && t.contains("Switched active session cwd back"))
+                    .map(|t| {
+                        t.contains("Removed worktree")
+                            && t.contains("Switched active session cwd back")
+                    })
                     .unwrap_or(false)
         }));
         assert!(!wt.path.exists());

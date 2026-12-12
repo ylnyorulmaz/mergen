@@ -1,4 +1,5 @@
 use crate::memory::MemoryStore;
+use crate::playbooks;
 use crate::skills;
 use crate::worktree;
 use serde::Deserialize;
@@ -14,8 +15,10 @@ const TAIL_PREVIEW_LINES: usize = 15;
 const MAX_PREVIEW_LINE_CHARS: usize = 240;
 const DEFAULT_BASH_TIMEOUT_SECS: u64 = 60;
 const MAX_BASH_TIMEOUT_SECS: u64 = 300;
+const MAX_DIFF_PREVIEW_LINES: usize = 20;
 
 static OFFLOAD_COUNTER: AtomicU64 = AtomicU64::new(0);
+static EDIT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub struct ToolContext<'a> {
     pub memory: &'a MemoryStore,
@@ -24,6 +27,10 @@ pub struct ToolContext<'a> {
     pub cwd: &'a mut PathBuf,
     pub max_output_lines: usize,
     pub max_output_chars: usize,
+    /// Workspace root used to resolve project-local `SKILL.md` playbooks.
+    pub workspace_root: &'a Path,
+    /// Home directory used to resolve user-global `~/.config/mergen/skills` playbooks.
+    pub home_dir: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +106,35 @@ pub fn tool_definitions() -> Value {
                         }
                     },
                     "required": ["path", "content"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "Surgically edit a text file by replacing an exact text block. Prefer this over write_file for small, targeted changes. Fails when old_text is missing or matches more than once (unless replace_all is true).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Path to the file to edit (relative to the active workspace/worktree cwd)."
+                        },
+                        "old_text": {
+                            "type": "string",
+                            "description": "Exact existing text block to replace. Must match the file verbatim, including whitespace."
+                        },
+                        "new_text": {
+                            "type": "string",
+                            "description": "Replacement text."
+                        },
+                        "replace_all": {
+                            "type": "boolean",
+                            "description": "Replace every occurrence of old_text instead of requiring exactly one match (default false)."
+                        }
+                    },
+                    "required": ["path", "old_text", "new_text"]
                 }
             }
         },
@@ -189,6 +225,23 @@ pub fn tool_definitions() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "load_skill",
+                "description": "Load the full body of a SKILL.md playbook listed in the Playbooks Index. Use this before following a playbook's steps.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "Playbook name from the Playbooks Index."
+                        }
+                    },
+                    "required": ["name"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "checkpoint_start",
                 "description": "Start a crash-safe checkpoint for a multi-step or long-running task (NEVER call for simple 1-turn queries). Writes task_plan.md and progress.md and inserts an in_progress row in state.db. Set use_worktree: true ONLY for multi-file or risky code changes inside a Git repo so edits stay isolated from the user's main working tree. Returns the checkpoint id.",
                 "parameters": {
@@ -264,6 +317,15 @@ struct WriteFileArgs {
 }
 
 #[derive(Deserialize)]
+struct EditFileArgs {
+    path: String,
+    old_text: String,
+    new_text: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
+#[derive(Deserialize)]
 struct RememberArgs {
     topic: String,
     fact: String,
@@ -284,6 +346,11 @@ struct SaveSkillArgs {
 
 #[derive(Deserialize)]
 struct ReadSkillArgs {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct LoadSkillArgs {
     name: String,
 }
 
@@ -329,6 +396,10 @@ pub async fn execute_tool(name: &str, args_json: &str, ctx: &mut ToolContext<'_>
             Ok(args) => run_write_file(args, ctx).await,
             Err(e) => Err(format!("invalid arguments for write_file: {e}")),
         },
+        "edit_file" => match serde_json::from_str::<EditFileArgs>(args_json) {
+            Ok(args) => run_edit_file(args, ctx).await,
+            Err(e) => Err(format!("invalid arguments for edit_file: {e}")),
+        },
         "remember" => match serde_json::from_str::<RememberArgs>(args_json) {
             Ok(args) => ctx.memory.remember(&args.topic, &args.fact),
             Err(e) => Err(format!("invalid arguments for remember: {e}")),
@@ -346,6 +417,10 @@ pub async fn execute_tool(name: &str, args_json: &str, ctx: &mut ToolContext<'_>
         "read_skill" => match serde_json::from_str::<ReadSkillArgs>(args_json) {
             Ok(args) => run_read_skill(args, ctx),
             Err(e) => Err(format!("invalid arguments for read_skill: {e}")),
+        },
+        "load_skill" => match serde_json::from_str::<LoadSkillArgs>(args_json) {
+            Ok(args) => run_load_skill(args, ctx),
+            Err(e) => Err(format!("invalid arguments for load_skill: {e}")),
         },
         "checkpoint_start" => match serde_json::from_str::<CheckpointStartArgs>(args_json) {
             Ok(args) => run_checkpoint_start(args, ctx).await,
@@ -381,14 +456,38 @@ pub fn check_safety_guard(command: &str) -> Result<(), String> {
         ("wipefs", "disk signature wiping (`wipefs`) is blocked"),
         (":(){", "fork bomb syntax is blocked"),
         ("(){ :|:&", "fork bomb syntax is blocked"),
-        (">/dev/sd", "direct write to block device `/dev/sd*` is blocked"),
-        ("> /dev/sd", "direct write to block device `/dev/sd*` is blocked"),
-        (">/dev/nvme", "direct write to block device `/dev/nvme*` is blocked"),
-        ("> /dev/nvme", "direct write to block device `/dev/nvme*` is blocked"),
-        (">/dev/hd", "direct write to block device `/dev/hd*` is blocked"),
-        ("> /dev/hd", "direct write to block device `/dev/hd*` is blocked"),
-        (">/dev/vd", "direct write to block device `/dev/vd*` is blocked"),
-        ("> /dev/vd", "direct write to block device `/dev/vd*` is blocked"),
+        (
+            ">/dev/sd",
+            "direct write to block device `/dev/sd*` is blocked",
+        ),
+        (
+            "> /dev/sd",
+            "direct write to block device `/dev/sd*` is blocked",
+        ),
+        (
+            ">/dev/nvme",
+            "direct write to block device `/dev/nvme*` is blocked",
+        ),
+        (
+            "> /dev/nvme",
+            "direct write to block device `/dev/nvme*` is blocked",
+        ),
+        (
+            ">/dev/hd",
+            "direct write to block device `/dev/hd*` is blocked",
+        ),
+        (
+            "> /dev/hd",
+            "direct write to block device `/dev/hd*` is blocked",
+        ),
+        (
+            ">/dev/vd",
+            "direct write to block device `/dev/vd*` is blocked",
+        ),
+        (
+            "> /dev/vd",
+            "direct write to block device `/dev/vd*` is blocked",
+        ),
         ("shred /dev/", "shredding raw block devices is blocked"),
         ("chmod -r 777 /", "recursive `chmod 777 /` is blocked"),
     ];
@@ -425,13 +524,11 @@ pub fn check_safety_guard(command: &str) -> Result<(), String> {
             );
         }
 
-        if cmd == "rm" {
-            if is_destructive_rm(&tokens[1..]) {
-                return Err(
-                    "blocked by runtime safety guard: destructive recursive `rm` on root/home/current directory is not allowed"
-                        .to_string(),
-                );
-            }
+        if cmd == "rm" && is_destructive_rm(&tokens[1..]) {
+            return Err(
+                "blocked by runtime safety guard: destructive recursive `rm` on root/home/current directory is not allowed"
+                    .to_string(),
+            );
         }
     }
 
@@ -483,7 +580,18 @@ fn is_destructive_rm(args: &[&str]) -> bool {
         let cleaned = target.trim_matches(|c| c == '"' || c == '\'');
         if matches!(
             cleaned,
-            "/" | "/*" | "~" | "~/" | "~/*" | "$home" | "$home/" | "$home/*" | "${home}" | "." | "./" | ".." | "../"
+            "/" | "/*"
+                | "~"
+                | "~/"
+                | "~/*"
+                | "$home"
+                | "$home/"
+                | "$home/*"
+                | "${home}"
+                | "."
+                | "./"
+                | ".."
+                | "../"
         ) {
             return true;
         }
@@ -500,10 +608,7 @@ fn collapse_whitespace(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-async fn run_bash_exec(
-    args: BashExecArgs,
-    ctx: &ToolContext<'_>,
-) -> Result<ToolExecution, String> {
+async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<ToolExecution, String> {
     check_safety_guard(&args.command)?;
 
     let timeout_secs = args
@@ -624,8 +729,12 @@ fn offload_to_temp_file(content: &str) -> Result<std::path::PathBuf, String> {
         ts,
         seq
     ));
-    std::fs::write(&path, content)
-        .map_err(|e| format!("failed to write offloaded output to {}: {e}", path.display()))?;
+    std::fs::write(&path, content).map_err(|e| {
+        format!(
+            "failed to write offloaded output to {}: {e}",
+            path.display()
+        )
+    })?;
     Ok(path)
 }
 
@@ -688,9 +797,9 @@ async fn run_write_file(args: WriteFileArgs, ctx: &ToolContext<'_>) -> Result<St
     let path = resolve_path(ctx.cwd, &args.path);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| format!("failed to create parent directory for `{}`: {e}", args.path))?;
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                format!("failed to create parent directory for `{}`: {e}", args.path)
+            })?;
         }
     }
 
@@ -700,7 +809,176 @@ async fn run_write_file(args: WriteFileArgs, ctx: &ToolContext<'_>) -> Result<St
 
     let bytes = args.content.len();
     let lines = args.content.lines().count();
-    Ok(format!("Wrote {bytes} bytes ({lines} lines) to `{}`.", args.path))
+    Ok(format!(
+        "Wrote {bytes} bytes ({lines} lines) to `{}`.",
+        args.path
+    ))
+}
+
+/// Resolves an `edit_file` target against the active workspace/worktree cwd.
+/// Relative paths may not escape the workspace root; absolute paths are allowed
+/// but must resolve to an existing regular file.
+fn resolve_edit_target(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`path` must not be empty".to_string());
+    }
+
+    let requested = Path::new(trimmed);
+    let resolved = resolve_path(cwd, trimmed);
+    let canonical = std::fs::canonicalize(&resolved)
+        .map_err(|e| format!("failed to resolve `{}`: {e}", raw))?;
+
+    if !canonical.is_file() {
+        return Err(format!("`{}` is not a regular file", raw));
+    }
+
+    if requested.is_relative() {
+        let root = std::fs::canonicalize(cwd)
+            .map_err(|e| format!("failed to resolve workspace root {}: {e}", cwd.display()))?;
+        if !canonical.starts_with(&root) {
+            return Err(format!(
+                "`{}` resolves outside the active workspace ({})",
+                raw,
+                root.display()
+            ));
+        }
+    }
+
+    Ok(canonical)
+}
+
+/// Writes `content` to `path` atomically: a sibling temp file is written first and
+/// then renamed over the target so readers never observe a half-written file.
+async fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let seq = EDIT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(
+        ".{file_name}.mergen_edit_{}_{seq}.tmp",
+        std::process::id()
+    ));
+
+    if let Err(e) = tokio::fs::write(&tmp_path, content).await {
+        return Err(format!(
+            "failed to stage edit for `{}`: {e}",
+            path.display()
+        ));
+    }
+
+    if let Ok(meta) = tokio::fs::metadata(path).await {
+        let _ = tokio::fs::set_permissions(&tmp_path, meta.permissions()).await;
+    }
+
+    if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!("failed to apply edit to `{}`: {e}", path.display()));
+    }
+
+    Ok(())
+}
+
+/// Renders a compact `-`/`+` diff summary of the replaced block.
+fn render_edit_diff(old_text: &str, new_text: &str) -> String {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+
+    let mut out = String::new();
+    for line in old_lines.iter().take(MAX_DIFF_PREVIEW_LINES) {
+        out.push_str("- ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    if old_lines.len() > MAX_DIFF_PREVIEW_LINES {
+        out.push_str(&format!(
+            "- ... ({} more removed lines)\n",
+            old_lines.len() - MAX_DIFF_PREVIEW_LINES
+        ));
+    }
+    for line in new_lines.iter().take(MAX_DIFF_PREVIEW_LINES) {
+        out.push_str("+ ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    if new_lines.len() > MAX_DIFF_PREVIEW_LINES {
+        out.push_str(&format!(
+            "+ ... ({} more added lines)\n",
+            new_lines.len() - MAX_DIFF_PREVIEW_LINES
+        ));
+    }
+
+    out.trim_end().to_string()
+}
+
+/// Counts how many lines precede `offset` in `content` (1-based line number).
+fn line_number_at(content: &str, offset: usize) -> usize {
+    content[..offset].matches('\n').count() + 1
+}
+
+async fn run_edit_file(args: EditFileArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
+    if args.old_text.is_empty() {
+        return Err("`old_text` must not be empty".to_string());
+    }
+    if args.old_text == args.new_text {
+        return Err("`old_text` and `new_text` are identical; nothing to change".to_string());
+    }
+
+    let path = resolve_edit_target(ctx.cwd, &args.path)?;
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| format!("failed to read `{}` as UTF-8 text: {e}", args.path))?;
+
+    let matches: Vec<(usize, usize)> = content
+        .match_indices(args.old_text.as_str())
+        .map(|(start, matched)| (start, start + matched.len()))
+        .collect();
+
+    if matches.is_empty() {
+        return Err(format!(
+            "`old_text` was not found in `{}`; the file was left unchanged",
+            args.path
+        ));
+    }
+
+    if !args.replace_all && matches.len() > 1 {
+        return Err(format!(
+            "`old_text` matched {} times in `{}`; include more surrounding context to target a single occurrence, or set `replace_all` to true. The file was left unchanged.",
+            matches.len(),
+            args.path
+        ));
+    }
+
+    let mut updated = String::with_capacity(content.len() + args.new_text.len());
+    let mut cursor = 0usize;
+    for (start, end) in &matches {
+        updated.push_str(&content[cursor..*start]);
+        updated.push_str(&args.new_text);
+        cursor = *end;
+    }
+    updated.push_str(&content[cursor..]);
+
+    atomic_write(&path, &updated).await?;
+
+    let first_start = matches[0].0;
+    let last_end = matches.last().expect("at least one match").1;
+    let start_line = line_number_at(&content, first_start);
+    let end_line = line_number_at(&content, last_end.saturating_sub(1));
+    let new_end_line = start_line + args.new_text.lines().count().saturating_sub(1);
+
+    let occurrence_note = if matches.len() == 1 {
+        "1 occurrence".to_string()
+    } else {
+        format!("{} occurrences", matches.len())
+    };
+
+    let diff = render_edit_diff(&args.old_text, &args.new_text);
+    let rendered = format!(
+        "Edited `{}` — lines {start_line}..={end_line} replaced with lines {start_line}..={new_end_line} ({occurrence_note}).\n\
+         --- diff ---\n{diff}",
+        args.path
+    );
+
+    clip_or_offload_output(&rendered, ctx.max_output_lines, ctx.max_output_chars)
 }
 
 fn run_recall(args: RecallArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
@@ -723,6 +1001,27 @@ fn run_read_skill(args: ReadSkillArgs, ctx: &ToolContext<'_>) -> Result<String, 
     let canonical = skills::sanitize_skill_name(&args.name)?;
     ctx.memory.record_skill_usage(&canonical)?;
     Ok(content)
+}
+
+/// Loads the full body of a `SKILL.md` playbook (project-local first, then user-global).
+fn run_load_skill(args: LoadSkillArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
+    let playbook = playbooks::find_playbook(ctx.workspace_root, ctx.home_dir, &args.name)?
+        .ok_or_else(|| {
+            format!(
+                "playbook `{}` not found in {} or {}",
+                args.name.trim(),
+                playbooks::PROJECT_PLAYBOOK_DIR,
+                playbooks::USER_PLAYBOOK_DIR
+            )
+        })?;
+
+    let body = playbooks::load_playbook_body(&playbook.path)?;
+    Ok(format!(
+        "# Playbook: {} ({})\n# Source: {}\n\n{body}",
+        playbook.name,
+        playbook.scope.label(),
+        playbook.path.display()
+    ))
 }
 
 async fn run_checkpoint_start(
@@ -941,6 +1240,333 @@ mod tests {
         }
     }
 
+    fn unique_test_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("mergen_tools_{tag}_{}_{nanos}", std::process::id()))
+    }
+
+    fn test_ctx<'a>(
+        store: &'a MemoryStore,
+        skills_dir: &'a Path,
+        planning_dir: &'a Path,
+        workspace_root: &'a Path,
+        cwd: &'a mut PathBuf,
+    ) -> ToolContext<'a> {
+        ToolContext {
+            memory: store,
+            skills_dir,
+            planning_dir,
+            cwd,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            workspace_root,
+            home_dir: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_file_replaces_single_unique_match_and_reports_line_range() {
+        let root = unique_test_root("edit_single");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.rs");
+        std::fs::write(&file, "fn main() {\n    println!(\"old\");\n}\n").unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"app.rs","old_text":"println!(\"old\")","new_text":"println!(\"new\")"}"#,
+            &mut ctx,
+        )
+        .await;
+
+        assert!(!res.is_error, "edit failed: {}", res.output);
+        assert!(res.output.contains("lines 2..=2"), "got: {}", res.output);
+        assert!(res.output.contains("1 occurrence"), "got: {}", res.output);
+        assert!(
+            res.output.contains("- println!(\"old\")"),
+            "got: {}",
+            res.output
+        );
+        assert!(
+            res.output.contains("+ println!(\"new\")"),
+            "got: {}",
+            res.output
+        );
+
+        let updated = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            updated, "fn main() {\n    println!(\"new\");\n}\n",
+            "file content must reflect the surgical edit"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_file_rejects_ambiguous_match_and_leaves_file_untouched() {
+        let root = unique_test_root("edit_multi");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("dup.txt");
+        let original = "alpha\nbeta\nalpha\n";
+        std::fs::write(&file, original).unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"dup.txt","old_text":"alpha","new_text":"gamma"}"#,
+            &mut ctx,
+        )
+        .await;
+
+        assert!(res.is_error, "ambiguous match must fail");
+        assert!(
+            res.output.contains("matched 2 times"),
+            "error must state the match count, got: {}",
+            res.output
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            original,
+            "file must remain untouched on ambiguous match"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_file_with_replace_all_updates_every_occurrence() {
+        let root = unique_test_root("edit_all");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("dup.txt");
+        std::fs::write(&file, "alpha\nbeta\nalpha\n").unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"dup.txt","old_text":"alpha","new_text":"gamma","replace_all":true}"#,
+            &mut ctx,
+        )
+        .await;
+
+        assert!(!res.is_error, "replace_all edit failed: {}", res.output);
+        assert!(res.output.contains("2 occurrences"), "got: {}", res.output);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "gamma\nbeta\ngamma\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_file_errors_on_missing_match_empty_old_text_and_missing_file() {
+        let root = unique_test_root("edit_err");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.txt");
+        let original = "hello world\n";
+        std::fs::write(&file, original).unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+
+        let missing = execute_tool(
+            "edit_file",
+            r#"{"path":"app.txt","old_text":"not present","new_text":"x"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(missing.is_error, "0 matches must fail");
+        assert!(
+            missing.output.contains("was not found"),
+            "got: {}",
+            missing.output
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        let empty = execute_tool(
+            "edit_file",
+            r#"{"path":"app.txt","old_text":"","new_text":"x"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(empty.is_error, "empty old_text must fail");
+        assert!(
+            empty.output.contains("must not be empty"),
+            "got: {}",
+            empty.output
+        );
+
+        let no_file = execute_tool(
+            "edit_file",
+            r#"{"path":"missing.txt","old_text":"a","new_text":"b"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(no_file.is_error, "missing file must fail");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_file_rejects_paths_outside_the_workspace() {
+        let root = unique_test_root("edit_scope");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&outside_file, "secret\n").unwrap();
+
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = workspace.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &workspace, &mut cwd);
+
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"../outside/secret.txt","old_text":"secret","new_text":"leaked"}"#,
+            &mut ctx,
+        )
+        .await;
+
+        assert!(res.is_error, "escaping the workspace must fail");
+        assert!(
+            res.output.contains("outside the active workspace"),
+            "got: {}",
+            res.output
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).unwrap(),
+            "secret\n",
+            "out-of-workspace file must stay untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn load_skill_returns_project_playbook_body_and_prefers_project_scope() {
+        let root = unique_test_root("load_skill");
+        let workspace = root.join("workspace");
+        let home = root.join("home");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let project_dir = workspace.join(".mergen/skills/review");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("SKILL.md"),
+            "---\nname: review\ndescription: Review code\n---\n\n# Review\n\nPROJECT_BODY_MARKER\n",
+        )
+        .unwrap();
+
+        let user_dir = home.join(".config/mergen/skills/review");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(
+            user_dir.join("SKILL.md"),
+            "---\nname: review\ndescription: Review code\n---\n\nUSER_BODY_MARKER\n",
+        )
+        .unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = workspace.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &workspace, &mut cwd);
+        ctx.home_dir = Some(&home);
+
+        let res = execute_tool("load_skill", r#"{"name":"review"}"#, &mut ctx).await;
+        assert!(!res.is_error, "load_skill failed: {}", res.output);
+        assert!(
+            res.output.contains("PROJECT_BODY_MARKER"),
+            "got: {}",
+            res.output
+        );
+        assert!(
+            !res.output.contains("USER_BODY_MARKER"),
+            "project playbook must win over user playbook"
+        );
+        assert!(
+            res.output.contains("Playbook: review (project)"),
+            "got: {}",
+            res.output
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn load_skill_falls_back_to_user_scope_and_errors_on_unknown_name() {
+        let root = unique_test_root("load_skill_user");
+        let workspace = root.join("workspace");
+        let home = root.join("home");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let user_dir = home.join(".config/mergen/skills/deploy");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(
+            user_dir.join("SKILL.md"),
+            "---\nname: deploy\ndescription: Deploy the app\n---\n\nUSER_BODY_MARKER\n",
+        )
+        .unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = workspace.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &workspace, &mut cwd);
+        ctx.home_dir = Some(&home);
+
+        let res = execute_tool("load_skill", r#"{"name":"deploy"}"#, &mut ctx).await;
+        assert!(!res.is_error, "load_skill failed: {}", res.output);
+        assert!(
+            res.output.contains("USER_BODY_MARKER"),
+            "got: {}",
+            res.output
+        );
+        assert!(
+            res.output.contains("Playbook: deploy (user)"),
+            "got: {}",
+            res.output
+        );
+
+        let missing = execute_tool("load_skill", r#"{"name":"absent"}"#, &mut ctx).await;
+        assert!(missing.is_error, "unknown playbook must fail");
+        assert!(
+            missing.output.contains("not found"),
+            "got: {}",
+            missing.output
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn output_clipping_and_offloading_works() {
         let short = "line 1\nline 2\nline 3";
@@ -978,6 +1604,7 @@ mod tests {
         let planning_dir = tmp_root.join(".planning");
         let store = MemoryStore::open_in_memory().expect("in-memory store");
         let mut active_cwd = tmp_root.clone();
+        let workspace_root = active_cwd.clone();
         let mut ctx = ToolContext {
             memory: &store,
             skills_dir: &skills_dir,
@@ -985,6 +1612,8 @@ mod tests {
             cwd: &mut active_cwd,
             max_output_lines: 40,
             max_output_chars: 4000,
+            workspace_root: &workspace_root,
+            home_dir: None,
         };
 
         let start_res = execute_tool(
@@ -993,7 +1622,11 @@ mod tests {
             &mut ctx,
         )
         .await;
-        assert!(!start_res.is_error, "unexpected error: {}", start_res.output);
+        assert!(
+            !start_res.is_error,
+            "unexpected error: {}",
+            start_res.output
+        );
         assert!(start_res.output.contains("Checkpoint #1"));
 
         let plan_text =
@@ -1015,7 +1648,9 @@ mod tests {
 
         let progress_text =
             std::fs::read_to_string(planning_dir.join("progress.md")).expect("progress.md");
-        assert!(progress_text.contains("[checkpoint #1 | completed] verified — All unit tests green"));
+        assert!(
+            progress_text.contains("[checkpoint #1 | completed] verified — All unit tests green")
+        );
         assert!(store.latest_in_progress_checkpoint().unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&tmp_root);
@@ -1032,6 +1667,7 @@ mod tests {
         let planning_dir = tmp_root.join(".planning");
         let store = MemoryStore::open_in_memory().expect("in-memory store");
         let mut active_cwd = tmp_root.clone();
+        let workspace_root = active_cwd.clone();
         let mut ctx = ToolContext {
             memory: &store,
             skills_dir: &skills_dir,
@@ -1039,6 +1675,8 @@ mod tests {
             cwd: &mut active_cwd,
             max_output_lines: 40,
             max_output_chars: 4000,
+            workspace_root: &workspace_root,
+            home_dir: None,
         };
 
         skills::save_skill(&skills_dir, "check_disk", "Inspect disk space", "df -h")
@@ -1073,6 +1711,7 @@ mod tests {
         let planning_dir = tmp_root.join(".planning");
         let store = MemoryStore::open_in_memory().expect("in-memory store");
         let mut active_cwd = tmp_root.clone();
+        let workspace_root = active_cwd.clone();
         let mut ctx = ToolContext {
             memory: &store,
             skills_dir: &skills_dir,
@@ -1080,6 +1719,8 @@ mod tests {
             cwd: &mut active_cwd,
             max_output_lines: 40,
             max_output_chars: 4000,
+            workspace_root: &workspace_root,
+            home_dir: None,
         };
 
         let write_res = execute_tool(
@@ -1152,6 +1793,7 @@ mod tests {
         let store = MemoryStore::open(&db_path).expect("open sqlite state.db");
 
         let mut active_cwd = repo.clone();
+        let workspace_root = active_cwd.clone();
         let mut ctx = ToolContext {
             memory: &store,
             skills_dir: &skills_dir,
@@ -1159,6 +1801,8 @@ mod tests {
             cwd: &mut active_cwd,
             max_output_lines: 40,
             max_output_chars: 4000,
+            workspace_root: &workspace_root,
+            home_dir: None,
         };
 
         // 1. Start checkpoint with use_worktree = true
@@ -1168,7 +1812,11 @@ mod tests {
             &mut ctx,
         )
         .await;
-        assert!(!start_res.is_error, "unexpected error: {}", start_res.output);
+        assert!(
+            !start_res.is_error,
+            "unexpected error: {}",
+            start_res.output
+        );
         assert!(start_res.output.contains("Isolated git worktree created"));
         assert_ne!(*ctx.cwd, repo, "active cwd must switch to worktree");
 
@@ -1194,7 +1842,10 @@ mod tests {
         // 3. Verify main working tree is COMPLETELY untouched
         assert!(!repo.join("isolated_only.txt").exists());
         assert!(!repo.join(".planning").exists());
-        assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "v1\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("app.txt")).unwrap(),
+            "v1\n"
+        );
         let main_status = std::process::Command::new("git")
             .arg("-C")
             .arg(&repo)
@@ -1202,7 +1853,9 @@ mod tests {
             .output()
             .expect("git status");
         assert!(
-            String::from_utf8_lossy(&main_status.stdout).trim().is_empty(),
+            String::from_utf8_lossy(&main_status.stdout)
+                .trim()
+                .is_empty(),
             "main working tree must stay completely clean, got: {}",
             String::from_utf8_lossy(&main_status.stdout)
         );
@@ -1263,6 +1916,7 @@ mod tests {
         let store = MemoryStore::open_in_memory().expect("in-memory store");
 
         let mut active_cwd = non_git.clone();
+        let workspace_root = active_cwd.clone();
         let mut ctx = ToolContext {
             memory: &store,
             skills_dir: &skills_dir,
@@ -1270,6 +1924,8 @@ mod tests {
             cwd: &mut active_cwd,
             max_output_lines: 40,
             max_output_chars: 4000,
+            workspace_root: &workspace_root,
+            home_dir: None,
         };
 
         let res = execute_tool(
@@ -1278,7 +1934,11 @@ mod tests {
             &mut ctx,
         )
         .await;
-        assert!(!res.is_error, "must degrade gracefully, got: {}", res.output);
+        assert!(
+            !res.is_error,
+            "must degrade gracefully, got: {}",
+            res.output
+        );
         assert!(res.output.contains("not a Git repository"));
         assert_eq!(*ctx.cwd, non_git);
 
