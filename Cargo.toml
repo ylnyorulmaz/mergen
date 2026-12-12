@@ -1,14 +1,14 @@
 [package]
 name = "mergen"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 description = "Ultra-lightweight, single-binary Rust AI agent harness with token economy, two-tier SQLite FTS5 memory, self-evolving skills, in-process delegate sub-agents, optional embedded web UI, ACP v1 stdio support, and optional git worktree isolation."
 license = "MIT"
 
 [features]
-default = ["web"]
-# Embedded web UI (`--web`). Disabling it yields a pure headless binary with
-# no web server code linked in at all.
+default = []
+# Embedded web UI (`--web`), opt-in: `cargo build --features web`. Without it
+# the binary is purely headless, with no web server code linked in at all.
 web = []
 
 [dependencies]

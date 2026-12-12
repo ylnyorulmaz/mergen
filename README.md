@@ -36,6 +36,12 @@ Most agent frameworks trade away speed, cost efficiency, and inspectability for 
   - `/resume` automatically re-attaches the session's `cwd` to the checkpoint's worktree if it still exists on disk; non-Git directories degrade gracefully with a clear notice.
 - **Runtime Safety Guard:**
   - Destructive shell commands (e.g., `rm -rf /`, `mkfs`, `dd if=`, block device overwrites, fork bombs) are blocked in Rust before `bash` is ever spawned.
+  - The guard is a best-effort pattern filter, not a sandbox: an obfuscated command (`bash -c`, `eval`, absolute binary paths) can slip past it. Run Mergen in a container or VM when the model is untrusted.
+- **Enforced boundaries (v0.7.2):**
+  - **Tool policy at dispatch.** Every tool call is checked against the context's allow-list before it runs, whether or not the tool appeared in the schema. A `delegate` sub-agent gets its own context with no delegate backend, no full schema, a read-only (`read_file`, `load_skill`) or edit (`+ edit_file`, `write_file`) allow-list and its own copy of the `cwd`, so it can neither run `bash_exec`, nor spawn another delegate (depth limit 1), nor move the parent into a worktree.
+  - **Workspace confinement.** `read_file`, `write_file` and `edit_file` canonicalize every path and refuse anything outside the workspace root and the active worktree: `../` traversal, absolute paths and symlinks pointing outside are all rejected. New files are checked through their deepest existing parent. The only exception is reading back Mergen's own clipped-output files (`mergen_out_*.log`) in the temp directory.
+  - **No secrets in child processes.** `bash_exec` removes provider API keys (`*_API_KEY`, the configured `api_key_env`) and `MERGEN_WEB_TOKEN` from the environment of the shell it spawns.
+  - **Resilient LLM client.** `429`, `408`, `5xx` and network failures are retried up to 4 attempts with jittered exponential backoff (honoring `Retry-After`, capped at 30 s); `400`/`401`/`403` and other client errors are never retried. Connecting may take at most 15 s and the response may go silent for at most 120 s, so long generations are not cut off.
 
 ## Architecture
 
@@ -90,6 +96,8 @@ mergen/
 
 Mergen ships an optional, dependency-free web UI. It is **off by default**: without `--web` no socket is opened, no port is bound, and no extra memory is used. The UI is a single embedded HTML file (`assets/ui.html`, ~18 KB) served over a minimal HTTP/1.1 + Server-Sent Events server built directly on `tokio::net::TcpListener` — no web framework is pulled in.
 
+The web module is opt-in at **compile time** as well (v0.7.2): build it with `cargo build --release --features web`. The default build is headless.
+
 ```bash
 # Loopback only (default host 127.0.0.1, default port 8080)
 mergen --web
@@ -105,7 +113,13 @@ export MERGEN_WEB_TOKEN=$(openssl rand -hex 24)
 mergen --web --host 0.0.0.0
 ```
 
-When a token is set, every API endpoint requires `Authorization: Bearer <token>`; the browser is prompted for it once and the value is kept in `localStorage`. The HTML shell itself stays reachable so the prompt can be shown.
+**A token is always required (v0.7.2).** On loopback without `MERGEN_WEB_TOKEN`, Mergen generates a random 256-bit session token at startup and prints a ready-to-open link (`http://127.0.0.1:8080/#token=...`). The token travels in the URL fragment, which browsers never send to the server; the UI moves it into `localStorage` and strips it from the address bar. Every API endpoint requires `Authorization: Bearer <token>`. The HTML shell itself stays reachable so the token prompt can be shown. The token cannot be changed or cleared through the API.
+
+**Hardening (v0.7.2).**
+- Every request must carry a `Host` header naming the bound address (or a loopback name when bound to loopback), which blocks DNS-rebinding attacks.
+- `POST`/`PUT`/`DELETE` requests with a cross-origin `Origin` header are rejected with `403`, and so are requests whose `Content-Type` is not `application/json` (no `text/plain` "simple request" CSRF).
+- Requests must arrive within 10 seconds (slowloris protection), at most 64 connections are served at once (the rest get `503`), bodies are capped at 1 MiB, and a failing `accept()` (e.g. `EMFILE`) is logged instead of stopping the server.
+- All SSE `data:` payloads are JSON-encoded.
 
 **Features**
 - Live chat over SSE, with tool calls and their output rendered as collapsible `<details>` blocks
@@ -132,10 +146,11 @@ The API key is **write-only**: the server never sends it back to the browser. Th
 
 A malformed `raw_config` is rejected with `400` and the file is left untouched. An empty `api_key` keeps the current key.
 
-**Feature flag.** The web code lives behind the `web` Cargo feature, which is on by default. Build a pure headless binary with no web code linked in at all:
+**Feature flag.** The web code lives behind the `web` Cargo feature, which is **off by default** since v0.7.2. The default build is a pure headless binary with no web code linked in at all:
 
 ```bash
-cargo build --release --no-default-features
+cargo build --release                 # headless
+cargo build --release --features web  # with the embedded web UI
 ```
 
 ## Git Worktree Isolation Workflow (v0.4)

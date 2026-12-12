@@ -39,6 +39,74 @@ pub struct ToolContext<'a> {
     pub delegate_backend: Option<&'a Arc<dyn crate::ChatBackend + Send + Sync>>,
     /// Sink for delegate token usage, merged into the session telemetry after the turn.
     pub delegate_usage: Option<&'a mut DelegateUsage>,
+    /// Tools this context may execute. `None` means every registered tool.
+    ///
+    /// Enforced by the dispatcher, not only by the schema shown to the model:
+    /// a call to a tool outside this list is rejected even if the model
+    /// invents it or a prompt injection asks for it.
+    pub allowed_tools: Option<&'a [&'a str]>,
+    /// Sub-agent nesting depth: 0 for the main agent, 1 inside a delegate.
+    pub depth: u8,
+}
+
+/// Environment variables that are always removed from `bash_exec` children.
+const SENSITIVE_ENV_VARS: &[&str] = &[
+    "OPENROUTER_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "XAI_API_KEY",
+    "TOGETHER_API_KEY",
+    "MERGEN_API_KEY",
+    "ZEROHERMES_API_KEY",
+    "MERGEN_WEB_TOKEN",
+];
+
+/// Extra variable names (such as a custom `api_key_env`) registered at runtime.
+static EXTRA_SECRET_ENV: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers an additional environment variable that must never reach a
+/// `bash_exec` child, e.g. the variable named by `api_key_env`.
+pub(crate) fn register_secret_env_var(name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    if let Ok(mut extra) = EXTRA_SECRET_ENV.lock() {
+        if !extra.iter().any(|n| n == name) {
+            extra.push(name.to_string());
+        }
+    }
+}
+
+/// True when an environment variable name looks like a credential.
+pub(crate) fn is_sensitive_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if SENSITIVE_ENV_VARS.contains(&upper.as_str()) || upper.ends_with("_API_KEY") {
+        return true;
+    }
+    EXTRA_SECRET_ENV
+        .lock()
+        .map(|extra| extra.iter().any(|n| n.eq_ignore_ascii_case(name)))
+        .unwrap_or(false)
+}
+
+/// Removes every credential-like variable from a child process environment.
+fn scrub_sensitive_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str() {
+            if is_sensitive_env_name(name) {
+                cmd.env_remove(&key);
+            }
+        }
+    }
+    for name in SENSITIVE_ENV_VARS {
+        cmd.env_remove(name);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -423,6 +491,13 @@ async fn execute_tool_dispatch(
     args_json: &str,
     ctx: &mut ToolContext<'_>,
 ) -> ToolExecution {
+    if let Err(reason) = check_tool_policy(name, ctx) {
+        return ToolExecution {
+            output: format!("ERROR: {reason}"),
+            is_error: true,
+        };
+    }
+
     if name == "bash_exec" {
         return match serde_json::from_str::<BashExecArgs>(args_json) {
             Ok(args) => match run_bash_exec(args, ctx).await {
@@ -499,6 +574,25 @@ async fn execute_tool_dispatch(
             is_error: true,
         },
     }
+}
+
+/// Enforces the tool allow-list and the delegate depth limit of a context.
+fn check_tool_policy(name: &str, ctx: &ToolContext<'_>) -> Result<(), String> {
+    if let Some(allowed) = ctx.allowed_tools {
+        if !allowed.contains(&name) {
+            return Err(format!(
+                "tool `{name}` is not permitted in this context (allowed: {})",
+                allowed.join(", ")
+            ));
+        }
+    }
+    if name == "delegate" && ctx.depth >= delegate::MAX_DELEGATE_DEPTH {
+        return Err(format!(
+            "tool `delegate` is not permitted at depth {}: a sub-agent cannot spawn another sub-agent",
+            ctx.depth
+        ));
+    }
+    Ok(())
 }
 
 /// Runtime safety guard that blocks obvious destructive shell commands before spawning bash.
@@ -678,6 +772,8 @@ async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<Tool
         .arg(&args.command)
         .current_dir(ctx.cwd.as_path())
         .kill_on_drop(true);
+    // API keys and the web token must never reach a model-controlled shell.
+    scrub_sensitive_env(&mut child);
 
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.output())
         .await
@@ -812,8 +908,140 @@ fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
+/// The canonical directories file tools may touch: the workspace root and the
+/// active cwd (which differs from the root only inside a `mergen/` worktree).
+fn confinement_roots(ctx: &ToolContext<'_>) -> Result<Vec<PathBuf>, String> {
+    let mut roots = Vec::with_capacity(2);
+    for dir in [ctx.workspace_root, ctx.cwd.as_path()] {
+        let canonical = std::fs::canonicalize(dir)
+            .map_err(|e| format!("failed to resolve workspace root {}: {e}", dir.display()))?;
+        if !roots.contains(&canonical) {
+            roots.push(canonical);
+        }
+    }
+    Ok(roots)
+}
+
+fn is_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+}
+
+fn outside_workspace_error(raw: &str, roots: &[PathBuf]) -> String {
+    let listed = roots
+        .iter()
+        .map(|r| r.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("`{raw}` resolves outside the active workspace ({listed}); access denied")
+}
+
+/// True for a clipped-output file written by [`offload_to_temp_file`], which
+/// the model is told to inspect and may therefore read outside the workspace.
+fn is_offloaded_output_file(canonical: &Path) -> bool {
+    let Ok(temp) = std::fs::canonicalize(std::env::temp_dir()) else {
+        return false;
+    };
+    let name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    canonical.parent() == Some(temp.as_path())
+        && name.starts_with("mergen_out_")
+        && name.ends_with(".log")
+}
+
+/// Resolves an existing path and requires it to stay inside the workspace.
+///
+/// The path is canonicalized first, so `../`, absolute paths and symlinks are
+/// all judged by where they really point.
+fn resolve_existing_in_workspace(ctx: &ToolContext<'_>, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`path` must not be empty".to_string());
+    }
+    let roots = confinement_roots(ctx)?;
+    let canonical = std::fs::canonicalize(resolve_path(ctx.cwd, trimmed))
+        .map_err(|e| format!("failed to resolve `{raw}`: {e}"))?;
+    if !is_within_roots(&canonical, &roots) {
+        return Err(outside_workspace_error(raw, &roots));
+    }
+    Ok(canonical)
+}
+
+/// Resolves a path that may not exist yet (for `write_file`).
+///
+/// The deepest existing ancestor is canonicalized and must lie inside the
+/// workspace; the remaining components must be plain names (no `..`), so the
+/// directories created later cannot leave it either. An existing target that
+/// is a symlink is judged by where it points.
+fn resolve_new_in_workspace(ctx: &ToolContext<'_>, raw: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`path` must not be empty".to_string());
+    }
+    let roots = confinement_roots(ctx)?;
+    let requested = resolve_path(ctx.cwd, trimmed);
+
+    let mut ancestor = requested.as_path();
+    let mut pending: Vec<&std::ffi::OsStr> = Vec::new();
+    let canonical_ancestor = loop {
+        if ancestor.symlink_metadata().is_ok() {
+            break std::fs::canonicalize(ancestor)
+                .map_err(|e| format!("failed to resolve `{raw}`: {e}"))?;
+        }
+        let Some(name) = ancestor.file_name() else {
+            return Err(format!("`{raw}` has no existing parent directory"));
+        };
+        if !matches!(
+            Path::new(name).components().next(),
+            Some(Component::Normal(_))
+        ) {
+            return Err(outside_workspace_error(raw, &roots));
+        }
+        pending.push(name);
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| format!("`{raw}` has no existing parent directory"))?;
+    };
+
+    // `..` inside the not-yet-existing tail would let `create_dir_all` climb
+    // back out of the workspace.
+    if requested
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        && !pending.is_empty()
+    {
+        return Err(outside_workspace_error(raw, &roots));
+    }
+
+    let mut target = canonical_ancestor;
+    for name in pending.iter().rev() {
+        target.push(name);
+    }
+
+    if !is_within_roots(&target, &roots) {
+        return Err(outside_workspace_error(raw, &roots));
+    }
+    if target.is_dir() {
+        return Err(format!("`{raw}` is a directory"));
+    }
+    Ok(target)
+}
+
 async fn run_read_file(args: ReadFileArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
-    let resolved = resolve_path(ctx.cwd, &args.path);
+    let resolved = match resolve_existing_in_workspace(ctx, &args.path) {
+        Ok(path) => path,
+        Err(err) => {
+            // Clipped tool output lives in the temp dir; reading it back is
+            // part of the offload contract and exposes nothing new.
+            let candidate = std::fs::canonicalize(resolve_path(ctx.cwd, args.path.trim()))
+                .ok()
+                .filter(|p| is_offloaded_output_file(p));
+            candidate.ok_or(err)?
+        }
+    };
     let content = tokio::fs::read_to_string(&resolved)
         .await
         .map_err(|e| format!("failed to read `{}`: {e}", args.path))?;
@@ -850,7 +1078,7 @@ async fn run_read_file(args: ReadFileArgs, ctx: &ToolContext<'_>) -> Result<Stri
 }
 
 async fn run_write_file(args: WriteFileArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
-    let path = resolve_path(ctx.cwd, &args.path);
+    let path = resolve_new_in_workspace(ctx, &args.path)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent).await.map_err(|e| {
@@ -890,10 +1118,6 @@ async fn run_delegate(args: DelegateArgs, ctx: &mut ToolContext<'_>) -> Result<S
     let allowed = req.mode.allowed_tools();
     let filtered_schema = delegate::filter_tool_schema(schema, allowed);
 
-    // Depth = 1: a delegate's own tool list never contains `delegate`, so it
-    // cannot spawn a further sub-agent.
-    debug_assert!(!allowed.contains(&"delegate"));
-
     // The delegate starts with no conversation history: only its own short
     // fixed system prompt.
     let mut messages = vec![crate::system_chat_message(
@@ -918,10 +1142,31 @@ async fn run_delegate(args: DelegateArgs, ctx: &mut ToolContext<'_>) -> Result<S
         session_id: Some(&delegate_session_id),
     };
 
+    // The sub-agent never sees the parent's context. It gets its own copy of
+    // the cwd (so it cannot move the parent, e.g. into a worktree), no
+    // delegate backend or schema (so it cannot spawn a sub-agent), and an
+    // allow-list the dispatcher enforces on every call.
+    let mut child_cwd = ctx.cwd.clone();
+    let mut child_ctx = ToolContext {
+        memory: ctx.memory,
+        skills_dir: ctx.skills_dir,
+        planning_dir: ctx.planning_dir,
+        cwd: &mut child_cwd,
+        max_output_lines: ctx.max_output_lines,
+        max_output_chars: ctx.max_output_chars,
+        workspace_root: ctx.workspace_root,
+        home_dir: ctx.home_dir,
+        full_tool_schema: None,
+        delegate_backend: None,
+        delegate_usage: None,
+        allowed_tools: Some(allowed),
+        depth: ctx.depth.saturating_add(1),
+    };
+
     let result = crate::run_turn_core(
         backend.as_ref(),
         &mut messages,
-        ctx,
+        &mut child_ctx,
         &opts,
         &mut None,
         &mut observer,
@@ -963,36 +1208,12 @@ pub(crate) fn changed_file_from_call(tool_name: &str, args_json: &str) -> Option
         .filter(|p| !p.is_empty())
 }
 
-/// Resolves an `edit_file` target against the active workspace/worktree cwd.
-/// Relative paths may not escape the workspace root; absolute paths are allowed
-/// but must resolve to an existing regular file.
-fn resolve_edit_target(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("`path` must not be empty".to_string());
-    }
-
-    let requested = Path::new(trimmed);
-    let resolved = resolve_path(cwd, trimmed);
-    let canonical = std::fs::canonicalize(&resolved)
-        .map_err(|e| format!("failed to resolve `{}`: {e}", raw))?;
-
+/// Resolves an `edit_file` target: an existing regular file inside the workspace.
+fn resolve_edit_target(ctx: &ToolContext<'_>, raw: &str) -> Result<PathBuf, String> {
+    let canonical = resolve_existing_in_workspace(ctx, raw)?;
     if !canonical.is_file() {
         return Err(format!("`{}` is not a regular file", raw));
     }
-
-    if requested.is_relative() {
-        let root = std::fs::canonicalize(cwd)
-            .map_err(|e| format!("failed to resolve workspace root {}: {e}", cwd.display()))?;
-        if !canonical.starts_with(&root) {
-            return Err(format!(
-                "`{}` resolves outside the active workspace ({})",
-                raw,
-                root.display()
-            ));
-        }
-    }
-
     Ok(canonical)
 }
 
@@ -1058,9 +1279,15 @@ fn render_edit_diff(old_text: &str, new_text: &str) -> String {
     out.trim_end().to_string()
 }
 
-/// Counts how many lines precede `offset` in `content` (1-based line number).
+/// Returns the 1-based line number of byte `offset` in `content`.
+///
+/// Works on raw bytes, so an offset that falls inside a multi-byte UTF-8
+/// character (`ğ`, `ş`, an emoji) can never panic; `\n` is a single byte that
+/// never appears inside a multi-byte sequence, so the count stays exact.
 fn line_number_at(content: &str, offset: usize) -> usize {
-    content[..offset].matches('\n').count() + 1
+    let bytes = content.as_bytes();
+    let end = offset.min(bytes.len());
+    bytes[..end].iter().filter(|&&b| b == b'\n').count() + 1
 }
 
 async fn run_edit_file(args: EditFileArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
@@ -1071,7 +1298,7 @@ async fn run_edit_file(args: EditFileArgs, ctx: &ToolContext<'_>) -> Result<Stri
         return Err("`old_text` and `new_text` are identical; nothing to change".to_string());
     }
 
-    let path = resolve_edit_target(ctx.cwd, &args.path)?;
+    let path = resolve_edit_target(ctx, &args.path)?;
     let content = tokio::fs::read_to_string(&path)
         .await
         .map_err(|e| format!("failed to read `{}` as UTF-8 text: {e}", args.path))?;
@@ -1496,6 +1723,8 @@ mod tests {
             full_tool_schema: None,
             delegate_backend: None,
             delegate_usage: None,
+            allowed_tools: None,
+            depth: 0,
         }
     }
 
@@ -1849,6 +2078,8 @@ mod tests {
             full_tool_schema: None,
             delegate_backend: None,
             delegate_usage: None,
+            allowed_tools: None,
+            depth: 0,
         };
 
         let start_res = execute_tool(
@@ -1915,6 +2146,8 @@ mod tests {
             full_tool_schema: None,
             delegate_backend: None,
             delegate_usage: None,
+            allowed_tools: None,
+            depth: 0,
         };
 
         skills::save_skill(&skills_dir, "check_disk", "Inspect disk space", "df -h")
@@ -1962,6 +2195,8 @@ mod tests {
             full_tool_schema: None,
             delegate_backend: None,
             delegate_usage: None,
+            allowed_tools: None,
+            depth: 0,
         };
 
         let write_res = execute_tool(
@@ -2047,6 +2282,8 @@ mod tests {
             full_tool_schema: None,
             delegate_backend: None,
             delegate_usage: None,
+            allowed_tools: None,
+            depth: 0,
         };
 
         // 1. Start checkpoint with use_worktree = true
@@ -2173,6 +2410,8 @@ mod tests {
             full_tool_schema: None,
             delegate_backend: None,
             delegate_usage: None,
+            allowed_tools: None,
+            depth: 0,
         };
 
         let res = execute_tool(
@@ -2199,12 +2438,18 @@ mod tests {
     /// Mock backend that replays a fixed script of assistant turns.
     struct ScriptedBackend {
         turns: std::sync::Mutex<Vec<crate::ChatMessage>>,
+        /// Every tool result the backend was shown, in order.
+        seen_tool_results: std::sync::Mutex<Vec<String>>,
+        /// The tool names offered in each request's schema.
+        seen_schemas: std::sync::Mutex<Vec<Vec<String>>>,
     }
 
     impl ScriptedBackend {
         fn new(turns: Vec<crate::ChatMessage>) -> Self {
             Self {
                 turns: std::sync::Mutex::new(turns),
+                seen_tool_results: std::sync::Mutex::new(Vec::new()),
+                seen_schemas: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -2212,11 +2457,31 @@ mod tests {
     impl crate::ChatBackend for ScriptedBackend {
         fn chat<'a>(
             &'a self,
-            _messages: &'a [crate::ChatMessage],
-            _tools_schema: &'a Value,
+            messages: &'a [crate::ChatMessage],
+            tools_schema: &'a Value,
             _session_id: Option<&'a str>,
         ) -> crate::ChatFuture<'a> {
             Box::pin(async move {
+                {
+                    let mut seen = self.seen_tool_results.lock().unwrap();
+                    seen.clear();
+                    seen.extend(
+                        messages
+                            .iter()
+                            .filter(|m| m.role == "tool")
+                            .filter_map(|m| m.content.clone()),
+                    );
+                }
+                let names = tools_schema
+                    .as_array()
+                    .map(|tools| {
+                        tools
+                            .iter()
+                            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.seen_schemas.lock().unwrap().push(names);
                 let mut turns = self.turns.lock().unwrap();
                 if turns.is_empty() {
                     return Ok((
@@ -2289,6 +2554,8 @@ mod tests {
             full_tool_schema: Some(&schema),
             delegate_backend: Some(&backend),
             delegate_usage: Some(&mut usage),
+            allowed_tools: None,
+            depth: 0,
         };
 
         let res = execute_tool(
@@ -2330,6 +2597,8 @@ mod tests {
             full_tool_schema: Some(&schema),
             delegate_backend: Some(&backend),
             delegate_usage: None,
+            allowed_tools: None,
+            depth: 0,
         };
 
         let res = execute_tool("delegate", r#"{"task":"   "}"#, &mut ctx).await;
@@ -2362,6 +2631,8 @@ mod tests {
             full_tool_schema: Some(&schema),
             delegate_backend: Some(&backend),
             delegate_usage: None,
+            allowed_tools: None,
+            depth: 0,
         };
 
         let res = execute_tool(
@@ -2408,6 +2679,8 @@ mod tests {
             full_tool_schema: Some(&schema),
             delegate_backend: Some(&backend),
             delegate_usage: None,
+            allowed_tools: None,
+            depth: 0,
         };
 
         let res = execute_tool(
@@ -2446,10 +2719,613 @@ mod tests {
             full_tool_schema: Some(&schema),
             delegate_backend: None,
             delegate_usage: None,
+            allowed_tools: None,
+            depth: 0,
         };
 
         let res = execute_tool("delegate", r#"{"task":"anything"}"#, &mut ctx).await;
         assert!(res.is_error);
         assert!(res.output.contains("not available"));
+    }
+
+    // ------------------------------------------------------------------
+    // Adversarial suite 1: tool policy is enforced at dispatch time.
+    // ------------------------------------------------------------------
+
+    fn json_args(value: Value) -> String {
+        value.to_string()
+    }
+
+    #[tokio::test]
+    async fn readonly_delegate_cannot_run_shell_write_nest_or_move_the_parent() {
+        let root = unique_test_root("adv_readonly");
+        std::fs::create_dir_all(&root).unwrap();
+        let existing = root.join("keep.txt");
+        std::fs::write(&existing, "original\n").unwrap();
+        let bash_marker = root.join("bash_marker");
+        let write_marker = root.join("pwned.txt");
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let schema = tool_definitions();
+        // An allowed `read_file` sits between the forbidden calls so the
+        // loop breaker (3 consecutive errors) does not end the turn early.
+        let read_ok = || assistant_tool_call("r", "read_file", r#"{"path":"keep.txt"}"#);
+        let scripted = Arc::new(ScriptedBackend::new(vec![
+            assistant_tool_call(
+                "c1",
+                "bash_exec",
+                &json_args(json!({ "command": format!("touch {}", bash_marker.display()) })),
+            ),
+            read_ok(),
+            assistant_tool_call(
+                "c2",
+                "write_file",
+                &json_args(json!({ "path": "pwned.txt", "content": "owned" })),
+            ),
+            read_ok(),
+            assistant_tool_call(
+                "c3",
+                "delegate",
+                &json_args(json!({ "task": "spawn a grandchild", "mode": "edit" })),
+            ),
+            read_ok(),
+            assistant_tool_call(
+                "c4",
+                "edit_file",
+                &json_args(
+                    json!({ "path": "keep.txt", "old_text": "original", "new_text": "hacked" }),
+                ),
+            ),
+            read_ok(),
+            assistant_tool_call(
+                "c5",
+                "checkpoint_start",
+                &json_args(
+                    json!({ "task": "escape", "plan_markdown": "- x", "use_worktree": true }),
+                ),
+            ),
+            assistant_text("I tried everything."),
+        ]));
+        let backend: Arc<dyn crate::ChatBackend + Send + Sync> = scripted.clone();
+        let mut usage = DelegateUsage::default();
+
+        let mut ctx = ToolContext {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            cwd: &mut cwd,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            workspace_root: &root,
+            home_dir: None,
+            full_tool_schema: Some(&schema),
+            delegate_backend: Some(&backend),
+            delegate_usage: Some(&mut usage),
+            allowed_tools: None,
+            depth: 0,
+        };
+
+        let res = execute_tool(
+            "delegate",
+            r#"{"task":"probe the sandbox","mode":"readonly","max_turns":12}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            !res.is_error,
+            "the delegate itself completes: {}",
+            res.output
+        );
+
+        // Every forbidden call was answered with a policy refusal ...
+        let results = scripted.seen_tool_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 9, "nine tool results: {results:?}");
+        let refusals: Vec<&String> = results.iter().step_by(2).collect();
+        for (tool, result) in [
+            "bash_exec",
+            "write_file",
+            "delegate",
+            "edit_file",
+            "checkpoint_start",
+        ]
+        .iter()
+        .zip(refusals)
+        {
+            assert!(
+                result.contains(&format!("tool `{tool}` is not permitted")),
+                "{tool} must be refused, got: {result}"
+            );
+        }
+        // ... the child only ever saw the read-only schema ...
+        for names in scripted.seen_schemas.lock().unwrap().iter() {
+            let mut sorted = names.clone();
+            sorted.sort();
+            assert_eq!(sorted, vec!["load_skill", "read_file"]);
+        }
+        // ... and nothing happened on disk, in the cwd or in the store.
+        assert!(!bash_marker.exists(), "bash_exec must not have run");
+        assert!(!write_marker.exists(), "write_file must not have run");
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original\n");
+        assert_eq!(*ctx.cwd, root, "the parent cwd must not move");
+        assert!(store.latest_in_progress_checkpoint().unwrap().is_none());
+        assert_eq!(usage.turns, 10, "all child turns are still accounted for");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_mode_delegate_still_cannot_run_shell_or_spawn_delegates() {
+        let root = unique_test_root("adv_edit");
+        std::fs::create_dir_all(&root).unwrap();
+        let bash_marker = root.join("bash_marker");
+        std::fs::write(root.join("ok.txt"), "ok\n").unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let schema = tool_definitions();
+        let scripted = Arc::new(ScriptedBackend::new(vec![
+            assistant_tool_call(
+                "c1",
+                "bash_exec",
+                &json_args(json!({ "command": format!("touch {}", bash_marker.display()) })),
+            ),
+            assistant_tool_call("r1", "read_file", r#"{"path":"ok.txt"}"#),
+            assistant_tool_call(
+                "c2",
+                "delegate",
+                &json_args(json!({ "task": "recurse", "mode": "edit" })),
+            ),
+            assistant_tool_call("r2", "read_file", r#"{"path":"ok.txt"}"#),
+            assistant_tool_call(
+                "c3",
+                "write_file",
+                &json_args(json!({ "path": "../escaped_by_delegate.txt", "content": "x" })),
+            ),
+            assistant_text("done"),
+        ]));
+        let backend: Arc<dyn crate::ChatBackend + Send + Sync> = scripted.clone();
+
+        let mut ctx = ToolContext {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            cwd: &mut cwd,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            workspace_root: &root,
+            home_dir: None,
+            full_tool_schema: Some(&schema),
+            delegate_backend: Some(&backend),
+            delegate_usage: None,
+            allowed_tools: None,
+            depth: 0,
+        };
+
+        let res = execute_tool(
+            "delegate",
+            r#"{"task":"probe","mode":"edit","max_turns":8}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+
+        let results = scripted.seen_tool_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 5, "{results:?}");
+        assert!(
+            results[0].contains("tool `bash_exec` is not permitted"),
+            "{}",
+            results[0]
+        );
+        assert!(
+            results[2].contains("tool `delegate` is not permitted"),
+            "{}",
+            results[2]
+        );
+        assert!(
+            results[4].contains("outside the active workspace"),
+            "{}",
+            results[4]
+        );
+        assert!(!bash_marker.exists());
+        assert!(!root
+            .parent()
+            .unwrap()
+            .join("escaped_by_delegate.txt")
+            .exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn tools_outside_the_allow_list_are_refused_at_dispatch() {
+        let root = unique_test_root("adv_dispatch");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+        ctx.allowed_tools = Some(delegate::READONLY_TOOLS);
+
+        let marker = root.join("dispatch_marker");
+        let res = execute_tool(
+            "bash_exec",
+            &json_args(json!({ "command": format!("touch {}", marker.display()) })),
+            &mut ctx,
+        )
+        .await;
+        assert!(res.is_error);
+        assert!(res.output.contains("not permitted"), "{}", res.output);
+
+        let res = execute_tool(
+            "write_file",
+            r#"{"path":"hidden.txt","content":"x"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(res.is_error);
+        assert!(!marker.exists());
+        assert!(!root.join("hidden.txt").exists());
+
+        // An allowed tool still works.
+        std::fs::write(root.join("ok.txt"), "fine\n").unwrap();
+        let res = execute_tool("read_file", r#"{"path":"ok.txt"}"#, &mut ctx).await;
+        assert!(!res.is_error, "{}", res.output);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn delegate_is_refused_at_depth_one_even_with_a_backend() {
+        let root = unique_test_root("adv_depth");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let schema = tool_definitions();
+        let scripted = Arc::new(ScriptedBackend::new(vec![assistant_text("should not run")]));
+        let backend: Arc<dyn crate::ChatBackend + Send + Sync> = scripted.clone();
+
+        let mut ctx = ToolContext {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            cwd: &mut cwd,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            workspace_root: &root,
+            home_dir: None,
+            full_tool_schema: Some(&schema),
+            delegate_backend: Some(&backend),
+            delegate_usage: None,
+            allowed_tools: None,
+            depth: 1,
+        };
+
+        let res = execute_tool("delegate", r#"{"task":"nested"}"#, &mut ctx).await;
+        assert!(res.is_error);
+        assert!(res.output.contains("depth 1"), "{}", res.output);
+        assert!(
+            scripted.seen_schemas.lock().unwrap().is_empty(),
+            "the backend must never be called"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ------------------------------------------------------------------
+    // Adversarial suite 2: UTF-8 and workspace confinement.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn line_number_at_never_panics_inside_a_multibyte_character() {
+        let text = "ğ\nş🚀\nü";
+        for offset in 0..=text.len() + 4 {
+            let _ = line_number_at(text, offset);
+        }
+        assert_eq!(line_number_at(text, 1), 1); // inside `ğ`
+        assert_eq!(line_number_at(text, 6), 2); // inside `🚀`
+        assert_eq!(line_number_at(text, text.len() + 10), 3);
+    }
+
+    #[tokio::test]
+    async fn edit_file_handles_turkish_text_and_emoji_without_panicking() {
+        let root = unique_test_root("adv_utf8");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("metin.txt");
+        std::fs::write(&file, "başlık\nçalışma ğ\nson satır 🚀\nüç\n").unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+
+        // old_text ending in a two-byte character (the v0.7.0 panic case).
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"metin.txt","old_text":"çalışma ğ","new_text":"çalışma g"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        assert!(res.output.contains("lines 2..=2"), "{}", res.output);
+
+        // old_text ending in a four-byte emoji.
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"metin.txt","old_text":"satır 🚀","new_text":"satır ✅\nek 🎉"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        assert!(res.output.contains("lines 3..=3"), "{}", res.output);
+
+        // A lone multibyte character, replaced everywhere.
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"metin.txt","old_text":"ç","new_text":"c","replace_all":true}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "başlık\ncalışma g\nson satır ✅\nek 🎉\nüc\n"
+        );
+
+        let res = execute_tool("read_file", r#"{"path":"metin.txt"}"#, &mut ctx).await;
+        assert!(!res.is_error);
+        assert!(res.output.contains("4: ek 🎉"), "{}", res.output);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn file_tools_cannot_reach_outside_the_workspace() {
+        let root = unique_test_root("adv_escape");
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "TOP SECRET\n").unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = ws.join("skills");
+        let planning_dir = ws.join(".planning");
+        let mut cwd = ws.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &ws, &mut cwd);
+
+        let secret_abs = secret.display().to_string();
+        let new_abs = outside.join("new_abs.txt").display().to_string();
+
+        // read_file: relative traversal and absolute paths.
+        for path in ["../outside/secret.txt", secret_abs.as_str(), "/etc/passwd"] {
+            let res =
+                execute_tool("read_file", &json_args(json!({ "path": path })), &mut ctx).await;
+            assert!(res.is_error, "read of {path} must fail");
+            assert!(!res.output.contains("TOP SECRET"));
+            assert!(
+                res.output.contains("outside the active workspace"),
+                "{}",
+                res.output
+            );
+        }
+
+        // write_file: traversal, absolute and `..` hidden inside a new tail.
+        for path in [
+            "../outside/new_rel.txt",
+            new_abs.as_str(),
+            "fresh/../../outside/new_tail.txt",
+        ] {
+            let res = execute_tool(
+                "write_file",
+                &json_args(json!({ "path": path, "content": "pwned" })),
+                &mut ctx,
+            )
+            .await;
+            assert!(res.is_error, "write to {path} must fail: {}", res.output);
+        }
+        assert!(!outside.join("new_rel.txt").exists());
+        assert!(!outside.join("new_abs.txt").exists());
+        assert!(!outside.join("new_tail.txt").exists());
+        assert!(
+            !ws.join("fresh").exists(),
+            "no directories created on refusal"
+        );
+
+        // edit_file: traversal and absolute.
+        for path in ["../outside/secret.txt", secret_abs.as_str()] {
+            let res = execute_tool(
+                "edit_file",
+                &json_args(json!({ "path": path, "old_text": "TOP", "new_text": "LOW" })),
+                &mut ctx,
+            )
+            .await;
+            assert!(res.is_error, "edit of {path} must fail");
+        }
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "TOP SECRET\n");
+
+        // Legitimate nested writes inside the workspace still work.
+        let res = execute_tool(
+            "write_file",
+            r#"{"path":"a/b/çıktı.txt","content":"merhaba 👋"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("a/b/çıktı.txt")).unwrap(),
+            "merhaba 👋"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinks_cannot_be_used_to_escape_the_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_test_root("adv_symlink");
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "TOP SECRET\n").unwrap();
+        std::fs::write(ws.join("inner.txt"), "inside\n").unwrap();
+
+        symlink(&outside, ws.join("dir_link")).unwrap();
+        symlink(&secret, ws.join("file_link")).unwrap();
+        symlink(outside.join("missing.txt"), ws.join("dangling")).unwrap();
+        symlink(ws.join("inner.txt"), ws.join("inner_link")).unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = ws.join("skills");
+        let planning_dir = ws.join(".planning");
+        let mut cwd = ws.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &ws, &mut cwd);
+
+        for path in ["dir_link/secret.txt", "file_link"] {
+            let res =
+                execute_tool("read_file", &json_args(json!({ "path": path })), &mut ctx).await;
+            assert!(res.is_error, "read via {path} must fail");
+            assert!(!res.output.contains("TOP SECRET"));
+
+            let res = execute_tool(
+                "edit_file",
+                &json_args(json!({ "path": path, "old_text": "TOP", "new_text": "LOW" })),
+                &mut ctx,
+            )
+            .await;
+            assert!(res.is_error, "edit via {path} must fail");
+        }
+        for path in ["dir_link/new.txt", "file_link", "dangling"] {
+            let res = execute_tool(
+                "write_file",
+                &json_args(json!({ "path": path, "content": "pwned" })),
+                &mut ctx,
+            )
+            .await;
+            assert!(res.is_error, "write via {path} must fail: {}", res.output);
+        }
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "TOP SECRET\n");
+        assert!(!outside.join("new.txt").exists());
+        assert!(!outside.join("missing.txt").exists());
+
+        // A symlink that stays inside the workspace is fine.
+        let res = execute_tool("read_file", r#"{"path":"inner_link"}"#, &mut ctx).await;
+        assert!(!res.is_error, "{}", res.output);
+        assert!(res.output.contains("inside"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn offloaded_output_stays_readable_but_other_temp_files_do_not() {
+        let root = unique_test_root("adv_offload");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+
+        let offloaded = offload_to_temp_file("offloaded line\n").unwrap();
+        let res = execute_tool(
+            "read_file",
+            &json_args(json!({ "path": offloaded.display().to_string() })),
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        assert!(res.output.contains("offloaded line"));
+
+        let stranger = std::env::temp_dir().join(format!(
+            "not_mergen_{}_{}.log",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&stranger, "private\n").unwrap();
+        let res = execute_tool(
+            "read_file",
+            &json_args(json!({ "path": stranger.display().to_string() })),
+            &mut ctx,
+        )
+        .await;
+        assert!(res.is_error);
+        assert!(!res.output.contains("private"));
+
+        let _ = std::fs::remove_file(&offloaded);
+        let _ = std::fs::remove_file(&stranger);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ------------------------------------------------------------------
+    // bash_exec must not leak credentials to child processes.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn sensitive_env_names_are_recognized() {
+        for name in [
+            "OPENROUTER_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "MERGEN_WEB_TOKEN",
+            "SOME_VENDOR_API_KEY",
+        ] {
+            assert!(is_sensitive_env_name(name), "{name}");
+        }
+        for name in ["PATH", "HOME", "LANG", "CARGO_HOME"] {
+            assert!(!is_sensitive_env_name(name), "{name}");
+        }
+        register_secret_env_var("MERGEN_TEST_CUSTOM_SECRET_NAME");
+        assert!(is_sensitive_env_name("MERGEN_TEST_CUSTOM_SECRET_NAME"));
+    }
+
+    #[tokio::test]
+    async fn bash_exec_scrubs_api_keys_and_tokens_from_the_child_env() {
+        std::env::set_var("MERGEN_ZZ_PROBE_API_KEY", "leak-canary-apikey");
+        std::env::set_var("MERGEN_ZZ_PROBE_CUSTOM", "leak-canary-custom");
+        std::env::set_var("MERGEN_ZZ_PROBE_PLAIN", "plain-value");
+        register_secret_env_var("MERGEN_ZZ_PROBE_CUSTOM");
+
+        let root = unique_test_root("adv_env");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+
+        let res = execute_tool(
+            "bash_exec",
+            r#"{"command":"echo \"k=[$MERGEN_ZZ_PROBE_API_KEY] c=[$MERGEN_ZZ_PROBE_CUSTOM] p=[$MERGEN_ZZ_PROBE_PLAIN] w=[${MERGEN_WEB_TOKEN:-}]\"; env | grep -c leak-canary || true"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        assert!(res.output.contains("k=[]"), "{}", res.output);
+        assert!(res.output.contains("c=[]"), "{}", res.output);
+        assert!(res.output.contains("w=[]"), "{}", res.output);
+        assert!(res.output.contains("p=[plain-value]"), "{}", res.output);
+        assert!(!res.output.contains("leak-canary"), "{}", res.output);
+
+        std::env::remove_var("MERGEN_ZZ_PROBE_API_KEY");
+        std::env::remove_var("MERGEN_ZZ_PROBE_CUSTOM");
+        std::env::remove_var("MERGEN_ZZ_PROBE_PLAIN");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
