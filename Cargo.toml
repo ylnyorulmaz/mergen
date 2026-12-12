@@ -1,12 +1,18 @@
 [package]
 name = "mergen"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
-description = "Ultra-lightweight, single-binary Rust AI agent harness with token economy, two-tier SQLite FTS5 memory, self-evolving skills, in-process delegate sub-agents, ACP v1 stdio support, and optional git worktree isolation."
+description = "Ultra-lightweight, single-binary Rust AI agent harness with token economy, two-tier SQLite FTS5 memory, self-evolving skills, in-process delegate sub-agents, optional embedded web UI, ACP v1 stdio support, and optional git worktree isolation."
 license = "MIT"
 
+[features]
+default = ["web"]
+# Embedded web UI (`--web`). Disabling it yields a pure headless binary with
+# no web server code linked in at all.
+web = []
+
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "process", "fs", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "process", "fs", "time", "sync", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
