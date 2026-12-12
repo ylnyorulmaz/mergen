@@ -468,8 +468,12 @@ async fn process_prompt_job(
                 &session.base_cwd,
                 runtime.resolved.home_dir.as_deref(),
             );
-            let _ = out_tx.send(agent_message_chunk(&session.id, &rendered));
-            let _ = out_tx.send(agent_message_chunk(&session.id, &playbooks));
+            // A single chunk keeps the two sections from running into each
+            // other in clients that concatenate agent messages.
+            let _ = out_tx.send(agent_message_chunk(
+                &session.id,
+                &format!("{rendered}\n{playbooks}"),
+            ));
             let _ = out_tx.send(jsonrpc_result(
                 job.request_id,
                 json!({ "stopReason": "end_turn" }),

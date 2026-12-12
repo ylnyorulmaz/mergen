@@ -6,6 +6,8 @@ mod playbooks;
 mod skills;
 mod tools;
 mod worktree;
+#[cfg(feature = "web")]
+mod web;
 
 pub(crate) use config::{Config, ResolvedConfig};
 use memory::{Checkpoint, MemoryStore};
@@ -1087,18 +1089,183 @@ enum CliMode {
     Interactive,
     OneShot(String),
     Acp,
+    #[cfg(feature = "web")]
+    Web {
+        host: String,
+        port: u16,
+    },
     Help,
     Version,
 }
 
-fn parse_cli_args(args: &[String]) -> CliMode {
-    match args {
-        [] => CliMode::Interactive,
-        [flag] if flag == "--acp" => CliMode::Acp,
-        [flag] if flag == "--help" || flag == "-h" => CliMode::Help,
-        [flag] if flag == "--version" || flag == "-V" => CliMode::Version,
-        _ => CliMode::OneShot(args.join(" ")),
+/// Options that only exist when the `web` feature is compiled in.
+#[cfg(feature = "web")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WebFlags {
+    host: String,
+    port: u16,
+}
+
+#[cfg(feature = "web")]
+impl Default for WebFlags {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+        }
     }
+}
+
+/// Parses the `--web`, `--host` and `--port` flags.
+///
+/// Returns an error message when a flag is malformed or when `--host`/`--port`
+/// are used without `--web`.
+#[cfg(feature = "web")]
+fn parse_web_flags(args: &[String]) -> Result<Option<WebFlags>, String> {
+    let mut flags = WebFlags::default();
+    let mut wants_web = false;
+    let mut saw_host = false;
+    let mut saw_port = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--web" => wants_web = true,
+            "--host" => {
+                saw_host = true;
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "`--host` requires an address argument".to_string())?;
+                flags.host = value.clone();
+                i += 1;
+            }
+            "--port" => {
+                saw_port = true;
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "`--port` requires a port number".to_string())?;
+                flags.port = value.parse::<u16>().map_err(|_| {
+                    format!("`--port` expects a number between 0 and 65535, got `{value}`")
+                })?;
+                i += 1;
+            }
+            other if other.starts_with("--host=") => {
+                saw_host = true;
+                flags.host = other.trim_start_matches("--host=").to_string();
+            }
+            other if other.starts_with("--port=") => {
+                saw_port = true;
+                let value = other.trim_start_matches("--port=");
+                flags.port = value.parse::<u16>().map_err(|_| {
+                    format!("`--port` expects a number between 0 and 65535, got `{value}`")
+                })?;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if (saw_host || saw_port) && !wants_web {
+        return Err("`--host` and `--port` require `--web`".to_string());
+    }
+
+    Ok(wants_web.then_some(flags))
+}
+
+#[cfg(not(feature = "web"))]
+fn parse_web_flags(args: &[String]) -> Result<Option<()>, String> {
+    // The binary was built without the web feature: the flags are unknown.
+    if args
+        .iter()
+        .any(|a| a == "--web" || a.starts_with("--host") || a.starts_with("--port"))
+    {
+        return Err(
+            "this binary was built without the `web` feature; rebuild with `--features web` to use `--web`"
+                .to_string(),
+        );
+    }
+    Ok(None)
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliMode, String> {
+    // `--web` is opt-in: without it the web module never starts, no port is
+    // opened and no extra memory is used.
+    #[cfg(feature = "web")]
+    if let Some(flags) = parse_web_flags(args)? {
+        return Ok(CliMode::Web {
+            host: flags.host,
+            port: flags.port,
+        });
+    }
+
+    #[cfg(not(feature = "web"))]
+    {
+        parse_web_flags(args)?;
+    }
+
+    match args {
+        [] => Ok(CliMode::Interactive),
+        [flag] if flag == "--acp" => Ok(CliMode::Acp),
+        [flag] if flag == "--help" || flag == "-h" => Ok(CliMode::Help),
+        [flag] if flag == "--version" || flag == "-V" => Ok(CliMode::Version),
+        _ => Ok(CliMode::OneShot(args.join(" "))),
+    }
+}
+
+/// Starts the embedded web UI.
+///
+/// The web server is only reachable through this entry point: neither the
+/// interactive CLI nor `--acp` ever opens a socket.
+#[cfg(feature = "web")]
+async fn run_web_mode(host: &str, port: u16) -> Result<(), String> {
+    let web_config = web::build_web_config(host, port).map_err(|e| e.to_string())?;
+
+    let resolved = config::discover_and_load_config()?;
+    let client: Arc<dyn ChatBackend + Send + Sync> =
+        Arc::new(LlmClient::from_config(&resolved.cfg, true)?);
+    let memory_store = Arc::new(MemoryStore::open(&resolved.db_path)?);
+
+    // The delegate may run on its own model; otherwise it reuses the main
+    // client.
+    let delegate: Arc<dyn ChatBackend + Send + Sync> =
+        match resolved.cfg.subagent_model.as_deref().map(str::trim) {
+            Some(model) if !model.is_empty() => {
+                let mut delegate_cfg = resolved.cfg.clone();
+                delegate_cfg.model = model.to_string();
+                Arc::new(LlmClient::from_config(&delegate_cfg, false)?)
+            }
+            _ => Arc::new(LlmClient::from_config(&resolved.cfg, false)?),
+        };
+
+    let base_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let session_id = cli_session_id(&base_cwd);
+    let tools_schema = tools::tool_definitions();
+    let system_prompt = build_fixed_system_prompt(
+        &resolved.soul_path,
+        &resolved.memory_path,
+        &resolved.skills_dir,
+        &base_cwd,
+        resolved.home_dir.as_deref(),
+    );
+
+    let state = Arc::new(web::WebState {
+        models: tokio::sync::Mutex::new((
+            resolved.cfg.model.clone(),
+            resolved.cfg.subagent_model.clone(),
+        )),
+        resolved,
+        memory: memory_store,
+        client,
+        delegate,
+        tools_schema,
+        base_cwd,
+        session_id,
+        telemetry: tokio::sync::Mutex::new(SessionTelemetry::default()),
+        messages: tokio::sync::Mutex::new(vec![system_chat_message(system_prompt)]),
+        config: tokio::sync::Mutex::new(web_config),
+    });
+
+    web::serve(state).await
 }
 
 #[tokio::main]
@@ -1111,7 +1278,7 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
-    let mode = parse_cli_args(&cli_args);
+    let mode = parse_cli_args(&cli_args)?;
 
     match mode {
         CliMode::Version => {
@@ -1129,7 +1296,19 @@ async fn run() -> Result<(), String> {
                    mergen --help        Show this help",
                 env!("CARGO_PKG_VERSION")
             );
+            #[cfg(feature = "web")]
+            println!(
+                "\n\
+                 Web UI:\n\
+                   mergen --web                  Start the embedded web UI (127.0.0.1:8080)\n\
+                   mergen --web --host 0.0.0.0   Bind another address (requires MERGEN_WEB_TOKEN)\n\
+                   mergen --web --port 9000      Use another port"
+            );
             return Ok(());
+        }
+        #[cfg(feature = "web")]
+        CliMode::Web { host, port } => {
+            return run_web_mode(&host, port).await;
         }
         CliMode::Acp => {
             let resolved = config::discover_and_load_config()?;
@@ -1462,14 +1641,65 @@ mod tests {
 
     #[test]
     fn cli_arg_parsing_handles_acp_interactive_and_one_shot() {
-        assert_eq!(parse_cli_args(&[]), CliMode::Interactive);
-        assert_eq!(parse_cli_args(&["--acp".to_string()]), CliMode::Acp);
-        assert_eq!(parse_cli_args(&["--version".to_string()]), CliMode::Version);
-        assert_eq!(parse_cli_args(&["--help".to_string()]), CliMode::Help);
+        assert_eq!(parse_cli_args(&[]).unwrap(), CliMode::Interactive);
         assert_eq!(
-            parse_cli_args(&["hello".to_string(), "world".to_string()]),
+            parse_cli_args(&["--acp".to_string()]).unwrap(),
+            CliMode::Acp
+        );
+        assert_eq!(
+            parse_cli_args(&["--version".to_string()]).unwrap(),
+            CliMode::Version
+        );
+        assert_eq!(
+            parse_cli_args(&["--help".to_string()]).unwrap(),
+            CliMode::Help
+        );
+        assert_eq!(
+            parse_cli_args(&["hello".to_string(), "world".to_string()]).unwrap(),
             CliMode::OneShot("hello world".to_string())
         );
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn cli_arg_parsing_recognises_web_flags() {
+        assert_eq!(
+            parse_cli_args(&["--web".to_string()]).unwrap(),
+            CliMode::Web {
+                host: "127.0.0.1".to_string(),
+                port: 8080,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "--web".to_string(),
+                "--host".to_string(),
+                "0.0.0.0".to_string(),
+                "--port".to_string(),
+                "9999".to_string(),
+            ])
+            .unwrap(),
+            CliMode::Web {
+                host: "0.0.0.0".to_string(),
+                port: 9999,
+            }
+        );
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn cli_arg_parsing_rejects_host_and_port_without_web() {
+        let err = parse_cli_args(&["--host".to_string(), "0.0.0.0".to_string()])
+            .expect_err("--host requires --web");
+        assert!(err.contains("--web"), "unexpected error: {err}");
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn cli_arg_parsing_rejects_malformed_port() {
+        let err = parse_cli_args(&["--web".to_string(), "--port".to_string(), "abc".to_string()])
+            .expect_err("malformed port is rejected");
+        assert!(err.contains("--port"), "unexpected error: {err}");
     }
 
     #[test]

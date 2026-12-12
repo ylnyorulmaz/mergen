@@ -86,6 +86,41 @@ mergen/
    - `/reset` — Clear conversation history, reset `cwd` to the base workspace, and rebuild the fixed system prompt
    - `/exit` or `/quit` — Exit the CLI
 
+## Embedded Web UI (v0.7, optional)
+
+Mergen ships an optional, dependency-free web UI. It is **off by default**: without `--web` no socket is opened, no port is bound, and no extra memory is used. The UI is a single embedded HTML file (`assets/ui.html`, ~18 KB) served over a minimal HTTP/1.1 + Server-Sent Events server built directly on `tokio::net::TcpListener` — no web framework is pulled in.
+
+```bash
+# Loopback only (default host 127.0.0.1, default port 8080)
+mergen --web
+
+# Another address or port
+mergen --web --host 0.0.0.0 --port 9000
+```
+
+**VPS safety lock.** Binding outside the loopback interface (`127.0.0.1`, `localhost`, `::1`) requires `MERGEN_WEB_TOKEN`. Without it the server refuses to start:
+
+```bash
+export MERGEN_WEB_TOKEN=$(openssl rand -hex 24)
+mergen --web --host 0.0.0.0
+```
+
+When a token is set, every API endpoint requires `Authorization: Bearer <token>`; the browser is prompted for it once and the value is kept in `localStorage`. The HTML shell itself stays reachable so the prompt can be shown.
+
+**Features**
+- Live chat over SSE, with tool calls and their output rendered as collapsible `<details>` blocks
+- The existing slash commands (`/skills`, `/stats`, `/reset`, `/checkpoints`, `/worktrees`) work straight from the chat box
+- Live telemetry panel: tokens in, cached tokens, cache hit ratio, tokens out, turns, delegate turns
+- Session panel with the active model and `subagent_model`, plus an in-session model override (the config file is never modified)
+- Loaded `SKILL.md` playbooks and the skill index
+- Active `mergen/*` Git worktrees
+
+**Feature flag.** The web code lives behind the `web` Cargo feature, which is on by default. Build a pure headless binary with no web code linked in at all:
+
+```bash
+cargo build --release --no-default-features
+```
+
 ## Git Worktree Isolation Workflow (v0.4)
 
 When tackling a multi-file refactor or risky edit inside a Git repository, Mergen can isolate all file and shell mutations in a dedicated Git worktree:
