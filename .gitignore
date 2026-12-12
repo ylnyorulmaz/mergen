@@ -1,0 +1,7 @@
+target/
+state.db
+state.db-wal
+state.db-shm
+zerohermes.toml
+.planning/
+/tmp/
