@@ -6,7 +6,7 @@ use crate::{
     build_fixed_system_prompt, build_resume_prompt, first_line_preview, format_checkpoints_list,
     handle_worktree_clean_command, handle_worktrees_command, reattach_checkpoint_worktree,
     run_agent_turn, system_chat_message, ChatBackend, ChatMessage, ResolvedConfig,
-    SessionTelemetry, TurnObserver, TurnOutcome, DEFAULT_PLANNING_DIR,
+    SessionTelemetry, TurnObserver, TurnOptions, TurnOutcome, DEFAULT_PLANNING_DIR,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -33,6 +33,8 @@ pub(crate) struct AcpRuntime {
     pub(crate) client: Arc<dyn ChatBackend>,
     pub(crate) memory_store: Arc<MemoryStore>,
     pub(crate) tools_schema: Value,
+    /// Backend used to run in-process `delegate` sub-agents.
+    pub(crate) delegate_backend: Option<Arc<dyn crate::ChatBackend + Send + Sync>>,
 }
 
 impl AcpRuntime {
@@ -46,7 +48,17 @@ impl AcpRuntime {
             client,
             memory_store,
             tools_schema: tools::tool_definitions(),
+            delegate_backend: None,
         }
+    }
+
+    /// Attaches the backend used for `delegate` sub-agents.
+    pub(crate) fn with_delegate_backend(
+        mut self,
+        backend: Option<Arc<dyn crate::ChatBackend + Send + Sync>>,
+    ) -> Self {
+        self.delegate_backend = backend;
+        self
     }
 }
 
@@ -425,7 +437,7 @@ async fn process_prompt_job(
 
     match trimmed {
         "/stats" => {
-            let stats = session.telemetry.format_stats();
+            let stats = session.telemetry.format_stats_with_delegate();
             let _ = out_tx.send(agent_message_chunk(&session.id, &stats));
             let _ = out_tx.send(jsonrpc_result(
                 job.request_id,
@@ -559,6 +571,7 @@ async fn run_prompt_with_engine(
     cancel_rx: &mut watch::Receiver<bool>,
     out_tx: &mpsc::UnboundedSender<Value>,
 ) {
+    let mut delegate_usage = crate::delegate::DelegateUsage::default();
     let mut tool_ctx = ToolContext {
         memory: &runtime.memory_store,
         skills_dir: &runtime.resolved.skills_dir,
@@ -568,24 +581,38 @@ async fn run_prompt_with_engine(
         max_output_chars: runtime.resolved.cfg.max_output_chars.max(256),
         workspace_root: &session.base_cwd,
         home_dir: runtime.resolved.home_dir.as_deref(),
+        full_tool_schema: Some(&runtime.tools_schema),
+        delegate_backend: runtime.delegate_backend.as_ref(),
+        delegate_usage: Some(&mut delegate_usage),
     };
 
     let mut observer = AcpTurnObserver::new(session.id.clone(), out_tx.clone());
 
-    match run_agent_turn(
+    let turn_result = run_agent_turn(
         runtime.client.as_ref(),
         &mut session.messages,
-        &runtime.tools_schema,
         &mut tool_ctx,
-        prompt_text,
-        runtime.resolved.cfg.max_tool_iterations,
+        &TurnOptions {
+            tools_schema: &runtime.tools_schema,
+            user_input: prompt_text,
+            max_iterations: runtime.resolved.cfg.max_tool_iterations,
+            session_id: Some(&session.id),
+        },
         &mut session.telemetry,
         &mut observer,
         Some(cancel_rx),
-        Some(&session.id),
     )
-    .await
-    {
+    .await;
+
+    // Merge the delegate sub-agent's usage into the session telemetry.
+    session.telemetry.add_delegate_usage(
+        delegate_usage.prompt_tokens,
+        delegate_usage.cached_tokens,
+        delegate_usage.completion_tokens,
+        delegate_usage.turns,
+    );
+
+    match turn_result {
         Ok(TurnOutcome::Cancelled) => {
             observer.flush_pending();
             let _ = out_tx.send(jsonrpc_result(
@@ -954,6 +981,14 @@ mod tests {
         tmp_root: &std::path::Path,
         backend: Arc<dyn ChatBackend>,
     ) -> Arc<AcpRuntime> {
+        build_test_runtime_with_delegate(tmp_root, backend, None)
+    }
+
+    fn build_test_runtime_with_delegate(
+        tmp_root: &std::path::Path,
+        backend: Arc<dyn ChatBackend>,
+        delegate_backend: Option<Arc<dyn ChatBackend + Send + Sync>>,
+    ) -> Arc<AcpRuntime> {
         let skills_dir = tmp_root.join("skills");
         let soul_path = tmp_root.join("SOUL.md");
         let memory_path = tmp_root.join("MEMORY.md");
@@ -963,6 +998,7 @@ mod tests {
         std::fs::write(&memory_path, "# Hot Memory\n- test fact").expect("write memory");
 
         let cfg = Config {
+            subagent_model: None,
             api_url: "http://127.0.0.1:0/v1".to_string(),
             api_key_env: String::new(),
             model: "test-model".to_string(),
@@ -983,7 +1019,7 @@ mod tests {
             home_dir: Some(tmp_root.join("home")),
         };
         let store = Arc::new(MemoryStore::open_in_memory().expect("in-memory store"));
-        Arc::new(AcpRuntime::new(resolved, backend, store))
+        Arc::new(AcpRuntime::new(resolved, backend, store).with_delegate_backend(delegate_backend))
     }
 
     fn parse_strict_ndjson(raw: &[u8]) -> Vec<Value> {
@@ -1709,6 +1745,7 @@ mod tests {
         std::fs::write(&soul_path, "Test soul").unwrap();
         std::fs::write(&memory_path, "Test memory").unwrap();
         let cfg = Config {
+            subagent_model: None,
             api_url: "http://127.0.0.1:0/v1".to_string(),
             api_key_env: String::new(),
             model: "test-model".to_string(),
@@ -1854,5 +1891,162 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn acp_delegate_runs_a_subagent_and_reports_only_its_summary() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!("mergen_acp_delegate_{nanos}"));
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        // The parent asks the delegate for a narrow investigation.
+        let parent = Arc::new(MockBackend::new(vec![
+            (
+                ChatMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call_delegate_1".to_string(),
+                        call_type: "function".to_string(),
+                        function: FunctionCall {
+                            name: "delegate".to_string(),
+                            arguments: r#"{"task":"find the answer","mode":"readonly"}"#
+                                .to_string(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                    name: None,
+                },
+                Some(Usage {
+                    prompt_tokens: 400,
+                    completion_tokens: 30,
+                    prompt_tokens_details: Some(PromptTokensDetails { cached_tokens: 200 }),
+                    cached_tokens: None,
+                    cache_read_input_tokens: None,
+                }),
+            ),
+            (
+                ChatMessage {
+                    role: "assistant".to_string(),
+                    content: Some("The sub-agent found the answer.".to_string()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                },
+                Some(Usage {
+                    prompt_tokens: 500,
+                    completion_tokens: 20,
+                    prompt_tokens_details: Some(PromptTokensDetails { cached_tokens: 450 }),
+                    cached_tokens: None,
+                    cache_read_input_tokens: None,
+                }),
+            ),
+        ]));
+
+        // The delegate backend answers with a short report.
+        let delegate: Arc<dyn ChatBackend + Send + Sync> = Arc::new(MockBackend::new(vec![(
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: Some("Answer: 42, located in src/answer.rs.".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            Some(Usage {
+                prompt_tokens: 120,
+                completion_tokens: 15,
+                prompt_tokens_details: Some(PromptTokensDetails { cached_tokens: 100 }),
+                cached_tokens: None,
+                cache_read_input_tokens: None,
+            }),
+        )]));
+
+        let runtime = build_test_runtime_with_delegate(&tmp_root, parent, Some(delegate));
+
+        let (mut client_in, server_in) = tokio::io::duplex(16 * 1024);
+        let (server_out, mut client_out) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn({
+            let rt = Arc::clone(&runtime);
+            async move {
+                run_acp_server(rt, BufReader::new(server_in), server_out)
+                    .await
+                    .map(|_| ())
+            }
+        });
+
+        client_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\".\",\"mcpServers\":[]}}\n",
+            )
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+
+        let mut session_id = String::new();
+        let mut buffer = vec![0u8; 8192];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let read = tokio::time::timeout_at(deadline, client_out.read(&mut buffer))
+                .await
+                .expect("timed out waiting for session/new")
+                .unwrap();
+            if read == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&buffer[..read]).to_string();
+            for line in text.lines() {
+                if let Ok(v) = serde_json::from_str::<Value>(line) {
+                    if let Some(id) = v.get("result").and_then(|r| r.get("sessionId")) {
+                        session_id = id.as_str().unwrap_or_default().to_string();
+                    }
+                }
+            }
+            if !session_id.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            !session_id.is_empty(),
+            "session/new must return a sessionId"
+        );
+
+        let prompt_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "find the answer"}]
+            }
+        });
+        client_in
+            .write_all(format!("{prompt_req}\n").as_bytes())
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+        drop(client_in);
+
+        let mut output = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            client_out.read_to_end(&mut output),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&output).to_string();
+
+        assert!(
+            text.contains("42"),
+            "the delegate report must reach the parent: {text}"
+        );
+        assert!(
+            text.contains("src/answer.rs"),
+            "the delegate report must reach the parent: {text}"
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

@@ -16,6 +16,9 @@ pub(crate) struct Config {
     #[serde(default)]
     pub(crate) api_key_env: String,
     pub(crate) model: String,
+    /// Optional model used by `delegate` sub-agents; falls back to `model`.
+    #[serde(default)]
+    pub(crate) subagent_model: Option<String>,
     #[serde(default = "default_max_output_lines")]
     pub(crate) max_output_lines: usize,
     #[serde(default = "default_max_output_chars")]
@@ -235,6 +238,9 @@ fn apply_env_overrides(cfg: &mut Config) {
     if let Some(model) = env_with_legacy("MERGEN_MODEL", "ZEROHERMES_MODEL") {
         cfg.model = model;
     }
+    if let Some(model) = env_with_legacy("MERGEN_SUBAGENT_MODEL", "ZEROHERMES_SUBAGENT_MODEL") {
+        cfg.subagent_model = Some(model);
+    }
     if let Some(key_env) = env_with_legacy("MERGEN_API_KEY_ENV", "ZEROHERMES_API_KEY_ENV") {
         cfg.api_key_env = key_env;
     }
@@ -334,6 +340,7 @@ pub(crate) fn discover_and_load_config() -> Result<ResolvedConfig, String> {
             api_url,
             api_key_env,
             model,
+            subagent_model: None,
             max_output_lines: default_max_output_lines(),
             max_output_chars: default_max_output_chars(),
             max_tool_iterations: default_max_tool_iterations(),
@@ -457,5 +464,36 @@ mod tests {
             }),
             Some(("mergen-model".to_string(), false))
         );
+    }
+
+    #[test]
+    fn subagent_model_env_override_is_applied() {
+        let mut cfg = Config {
+            api_url: "https://api.openai.com/v1".to_string(),
+            api_key_env: "MERGEN_API_KEY".to_string(),
+            model: "main-model".to_string(),
+            subagent_model: None,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            max_tool_iterations: 20,
+            db_path: String::new(),
+            skills_dir: String::new(),
+            soul_path: String::new(),
+            memory_path: String::new(),
+        };
+
+        std::env::set_var("MERGEN_SUBAGENT_MODEL", "anthropic/claude-haiku");
+        apply_env_overrides(&mut cfg);
+        assert_eq!(
+            cfg.subagent_model.as_deref(),
+            Some("anthropic/claude-haiku")
+        );
+        std::env::remove_var("MERGEN_SUBAGENT_MODEL");
+
+        cfg.subagent_model = None;
+        std::env::set_var("ZEROHERMES_SUBAGENT_MODEL", "legacy/subagent");
+        apply_env_overrides(&mut cfg);
+        assert_eq!(cfg.subagent_model.as_deref(), Some("legacy/subagent"));
+        std::env::remove_var("ZEROHERMES_SUBAGENT_MODEL");
     }
 }

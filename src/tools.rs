@@ -1,3 +1,4 @@
+use crate::delegate::{self, DelegateArgs, DelegateUsage};
 use crate::memory::MemoryStore;
 use crate::playbooks;
 use crate::skills;
@@ -6,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -31,6 +33,12 @@ pub struct ToolContext<'a> {
     pub workspace_root: &'a Path,
     /// Home directory used to resolve user-global `~/.config/mergen/skills` playbooks.
     pub home_dir: Option<&'a Path>,
+    /// Full tool schema; the delegate filters it down to its own profile.
+    pub full_tool_schema: Option<&'a Value>,
+    /// Backend used to run the in-process `delegate` sub-agent.
+    pub delegate_backend: Option<&'a Arc<dyn crate::ChatBackend + Send + Sync>>,
+    /// Sink for delegate token usage, merged into the session telemetry after the turn.
+    pub delegate_usage: Option<&'a mut DelegateUsage>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,7 +54,7 @@ pub fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "bash_exec",
-                "description": "Execute a bash command. Batch related read-only commands together to minimize round-trips. Long output (> max_output_lines or > 4000 chars) is offloaded to a temp file.",
+                "description": "Execute a bash command. Batch related read-only commands together to minimize round-trips. Long output (> max_output_lines or > 4000 chars) is offloaded to a temp file. Discovery recipes (prefer these over blind `ls`/`cat`): `rg --files -g '<glob>'` to list files, `rg -n '<pattern>'` to search text, `fd '<name>'` for filename search, `git grep -n '<pattern>'` for tracked files only. Always scope with `-g`/`--glob` and pipe to `head` to keep output small.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -242,6 +250,37 @@ pub fn tool_definitions() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "delegate",
+                "description": "Delegate one narrow, self-contained subtask to an in-process sub-agent that starts with no conversation history. Use it for focused investigation or a scoped edit so the main context stays small; the sub-agent returns only a short report. The sub-agent can never delegate again. It cannot run shell commands: run builds and tests yourself.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task": {
+                            "type": "string",
+                            "description": "Self-contained task the sub-agent can finish on its own. State exactly what to look for or change."
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["readonly", "edit"],
+                            "description": "readonly (default): the sub-agent may only read files. edit: it may also use edit_file/write_file inside the active workspace."
+                        },
+                        "max_turns": {
+                            "type": "integer",
+                            "description": "Maximum agent turns for the sub-agent (default 6, hard cap 12)."
+                        },
+                        "focus_paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional file or directory hints the sub-agent should inspect first."
+                        }
+                    },
+                    "required": ["task"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "checkpoint_start",
                 "description": "Start a crash-safe checkpoint for a multi-step or long-running task (NEVER call for simple 1-turn queries). Writes task_plan.md and progress.md and inserts an in_progress row in state.db. Set use_worktree: true ONLY for multi-file or risky code changes inside a Git repo so edits stay isolated from the user's main working tree. Returns the checkpoint id.",
                 "parameters": {
@@ -370,7 +409,20 @@ struct CheckpointUpdateArgs {
     note: String,
 }
 
+/// Executes a tool by name.
+///
+/// The call is boxed so the `delegate` sub-agent can call back into this
+/// dispatcher without the compiler rejecting the (bounded, depth = 1)
+/// recursion.
 pub async fn execute_tool(name: &str, args_json: &str, ctx: &mut ToolContext<'_>) -> ToolExecution {
+    Box::pin(execute_tool_dispatch(name, args_json, ctx)).await
+}
+
+async fn execute_tool_dispatch(
+    name: &str,
+    args_json: &str,
+    ctx: &mut ToolContext<'_>,
+) -> ToolExecution {
     if name == "bash_exec" {
         return match serde_json::from_str::<BashExecArgs>(args_json) {
             Ok(args) => match run_bash_exec(args, ctx).await {
@@ -421,6 +473,10 @@ pub async fn execute_tool(name: &str, args_json: &str, ctx: &mut ToolContext<'_>
         "load_skill" => match serde_json::from_str::<LoadSkillArgs>(args_json) {
             Ok(args) => run_load_skill(args, ctx),
             Err(e) => Err(format!("invalid arguments for load_skill: {e}")),
+        },
+        "delegate" => match serde_json::from_str::<DelegateArgs>(args_json) {
+            Ok(args) => run_delegate(args, ctx).await,
+            Err(e) => Err(format!("invalid arguments for delegate: {e}")),
         },
         "checkpoint_start" => match serde_json::from_str::<CheckpointStartArgs>(args_json) {
             Ok(args) => run_checkpoint_start(args, ctx).await,
@@ -815,6 +871,98 @@ async fn run_write_file(args: WriteFileArgs, ctx: &ToolContext<'_>) -> Result<St
     ))
 }
 
+/// Runs an in-process `delegate` sub-agent.
+///
+/// The delegate shares this process and event loop but has its own message
+/// history, its own reduced tool set and its own short system prompt. It runs
+/// through the same turn core as the main agent, so both share the loop
+/// breaker and the cancellation handling.
+async fn run_delegate(args: DelegateArgs, ctx: &mut ToolContext<'_>) -> Result<String, String> {
+    let req = delegate::DelegateRequest::from_args(args)?;
+
+    let Some(schema) = ctx.full_tool_schema else {
+        return Err("delegate is not available in this context".to_string());
+    };
+    let Some(backend) = ctx.delegate_backend else {
+        return Err("delegate is not available in this context".to_string());
+    };
+
+    let allowed = req.mode.allowed_tools();
+    let filtered_schema = delegate::filter_tool_schema(schema, allowed);
+
+    // Depth = 1: a delegate's own tool list never contains `delegate`, so it
+    // cannot spawn a further sub-agent.
+    debug_assert!(!allowed.contains(&"delegate"));
+
+    // The delegate starts with no conversation history: only its own short
+    // fixed system prompt.
+    let mut messages = vec![crate::system_chat_message(
+        delegate::build_delegate_system_prompt(&req),
+    )];
+
+    let mut sink = delegate::DelegateUsage::default();
+    let mut observer = crate::DelegateObserver::default();
+
+    // The delegate gets its own stable identity so OpenRouter keeps all of its
+    // turns on one provider and the sub-agent's own prefix stays cacheable.
+    let delegate_session_id = crate::make_session_id(&format!(
+        "delegate|{}|{}",
+        std::process::id(),
+        ctx.cwd.display()
+    ));
+
+    let opts = crate::TurnOptions {
+        tools_schema: &filtered_schema,
+        user_input: &delegate::build_delegate_task_message(&req),
+        max_iterations: req.max_turns as usize,
+        session_id: Some(&delegate_session_id),
+    };
+
+    let result = crate::run_turn_core(
+        backend.as_ref(),
+        &mut messages,
+        ctx,
+        &opts,
+        &mut None,
+        &mut observer,
+    )
+    .await;
+
+    let turn = match result {
+        Ok(turn) => turn,
+        Err(err) => return Err(format!("delegate failed: {err}")),
+    };
+
+    sink.prompt_tokens = turn.telemetry.prompt_tokens;
+    sink.cached_tokens = turn.telemetry.cached_tokens;
+    sink.completion_tokens = turn.telemetry.completion_tokens;
+    sink.turns = turn.telemetry.llm_turns;
+
+    if let Some(target) = ctx.delegate_usage.as_deref_mut() {
+        target.merge(&sink);
+    }
+
+    Ok(delegate::format_delegate_result(
+        &req,
+        &turn.final_text,
+        &observer.changed_files,
+        sink.turns as u32,
+    ))
+}
+
+/// Extracts the affected path from a delegate's file-modifying tool call.
+pub(crate) fn changed_file_from_call(tool_name: &str, args_json: &str) -> Option<String> {
+    if tool_name != "edit_file" && tool_name != "write_file" {
+        return None;
+    }
+    let value: Value = serde_json::from_str(args_json).ok()?;
+    value
+        .get("path")
+        .and_then(|p| p.as_str())
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+}
+
 /// Resolves an `edit_file` target against the active workspace/worktree cwd.
 /// Relative paths may not escape the workspace root; absolute paths are allowed
 /// but must resolve to an existing regular file.
@@ -1202,6 +1350,87 @@ async fn run_checkpoint_update(
 mod tests {
     use super::*;
 
+    fn tool_names() -> Vec<String> {
+        tool_definitions()
+            .as_array()
+            .expect("tool schema must be an array")
+            .iter()
+            .filter_map(|t| {
+                t.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .map(|n| n.to_string())
+            })
+            .collect()
+    }
+
+    fn tool_description(name: &str) -> String {
+        tool_definitions()
+            .as_array()
+            .expect("tool schema must be an array")
+            .iter()
+            .find(|t| {
+                t.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    == Some(name)
+            })
+            .and_then(|t| {
+                t.get("function")
+                    .and_then(|f| f.get("description"))
+                    .and_then(|d| d.as_str())
+            })
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn bash_exec_advertises_discovery_recipes() {
+        let description = tool_description("bash_exec");
+        for recipe in ["rg --files", "rg -n", "fd ", "git grep"] {
+            assert!(
+                description.contains(recipe),
+                "bash_exec description must mention `{recipe}`"
+            );
+        }
+    }
+
+    #[test]
+    fn no_dedicated_grep_or_glob_tool_is_registered() {
+        let names = tool_names();
+        assert!(
+            !names.iter().any(|n| n == "grep" || n == "glob"),
+            "discovery must stay inside bash_exec, found: {names:?}"
+        );
+    }
+
+    #[test]
+    fn delegate_tool_is_registered_with_a_task_parameter() {
+        let names = tool_names();
+        assert!(names.contains(&"delegate".to_string()));
+
+        let schema = tool_definitions();
+        let delegate = schema
+            .as_array()
+            .expect("tool schema must be an array")
+            .iter()
+            .find(|t| {
+                t.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    == Some("delegate")
+            })
+            .expect("delegate tool must exist");
+
+        let required = delegate
+            .get("function")
+            .and_then(|f| f.get("parameters"))
+            .and_then(|p| p.get("required"))
+            .and_then(|r| r.as_array())
+            .expect("delegate must declare required parameters");
+        assert!(required.iter().any(|r| r.as_str() == Some("task")));
+    }
+
     #[test]
     fn safety_guard_blocks_destructive_commands() {
         let blocked = [
@@ -1264,6 +1493,9 @@ mod tests {
             max_output_chars: 4000,
             workspace_root,
             home_dir: None,
+            full_tool_schema: None,
+            delegate_backend: None,
+            delegate_usage: None,
         }
     }
 
@@ -1614,6 +1846,9 @@ mod tests {
             max_output_chars: 4000,
             workspace_root: &workspace_root,
             home_dir: None,
+            full_tool_schema: None,
+            delegate_backend: None,
+            delegate_usage: None,
         };
 
         let start_res = execute_tool(
@@ -1677,6 +1912,9 @@ mod tests {
             max_output_chars: 4000,
             workspace_root: &workspace_root,
             home_dir: None,
+            full_tool_schema: None,
+            delegate_backend: None,
+            delegate_usage: None,
         };
 
         skills::save_skill(&skills_dir, "check_disk", "Inspect disk space", "df -h")
@@ -1721,6 +1959,9 @@ mod tests {
             max_output_chars: 4000,
             workspace_root: &workspace_root,
             home_dir: None,
+            full_tool_schema: None,
+            delegate_backend: None,
+            delegate_usage: None,
         };
 
         let write_res = execute_tool(
@@ -1803,6 +2044,9 @@ mod tests {
             max_output_chars: 4000,
             workspace_root: &workspace_root,
             home_dir: None,
+            full_tool_schema: None,
+            delegate_backend: None,
+            delegate_usage: None,
         };
 
         // 1. Start checkpoint with use_worktree = true
@@ -1926,6 +2170,9 @@ mod tests {
             max_output_chars: 4000,
             workspace_root: &workspace_root,
             home_dir: None,
+            full_tool_schema: None,
+            delegate_backend: None,
+            delegate_usage: None,
         };
 
         let res = execute_tool(
@@ -1947,5 +2194,262 @@ mod tests {
         assert_eq!(cp.worktree_branch, None);
 
         let _ = std::fs::remove_dir_all(&non_git);
+    }
+
+    /// Mock backend that replays a fixed script of assistant turns.
+    struct ScriptedBackend {
+        turns: std::sync::Mutex<Vec<crate::ChatMessage>>,
+    }
+
+    impl ScriptedBackend {
+        fn new(turns: Vec<crate::ChatMessage>) -> Self {
+            Self {
+                turns: std::sync::Mutex::new(turns),
+            }
+        }
+    }
+
+    impl crate::ChatBackend for ScriptedBackend {
+        fn chat<'a>(
+            &'a self,
+            _messages: &'a [crate::ChatMessage],
+            _tools_schema: &'a Value,
+            _session_id: Option<&'a str>,
+        ) -> crate::ChatFuture<'a> {
+            Box::pin(async move {
+                let mut turns = self.turns.lock().unwrap();
+                if turns.is_empty() {
+                    return Ok((
+                        crate::ChatMessage {
+                            role: "assistant".to_string(),
+                            content: Some("done".to_string()),
+                            tool_calls: None,
+                            tool_call_id: None,
+                            name: None,
+                        },
+                        None,
+                    ));
+                }
+                Ok((turns.remove(0), None))
+            })
+        }
+    }
+
+    fn assistant_text(content: &str) -> crate::ChatMessage {
+        crate::ChatMessage {
+            role: "assistant".to_string(),
+            content: Some(content.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    fn assistant_tool_call(id: &str, name: &str, arguments: &str) -> crate::ChatMessage {
+        crate::ChatMessage {
+            role: "assistant".to_string(),
+            content: None,
+            tool_calls: Some(vec![crate::ToolCall {
+                id: id.to_string(),
+                call_type: "function".to_string(),
+                function: crate::FunctionCall {
+                    name: name.to_string(),
+                    arguments: arguments.to_string(),
+                },
+            }]),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delegate_returns_only_the_trimmed_final_report() {
+        let root = unique_test_root("delegate_report");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let schema = tool_definitions();
+        let backend: Arc<dyn crate::ChatBackend + Send + Sync> = Arc::new(ScriptedBackend::new(
+            vec![assistant_text("The parser lives in src/parser.rs line 42.")],
+        ));
+        let mut usage = DelegateUsage::default();
+
+        let mut ctx = ToolContext {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            cwd: &mut cwd,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            workspace_root: &root,
+            home_dir: None,
+            full_tool_schema: Some(&schema),
+            delegate_backend: Some(&backend),
+            delegate_usage: Some(&mut usage),
+        };
+
+        let res = execute_tool(
+            "delegate",
+            r#"{"task":"where is the parser?","mode":"readonly"}"#,
+            &mut ctx,
+        )
+        .await;
+
+        assert!(!res.is_error, "delegate must succeed, got: {}", res.output);
+        assert!(res.output.contains("src/parser.rs line 42"));
+        assert!(res.output.contains("1 turn(s)"));
+        assert!(res.output.contains("readonly"));
+        assert_eq!(usage.turns, 1, "delegate usage must be reported");
+    }
+
+    #[tokio::test]
+    async fn delegate_rejects_an_empty_task() {
+        let root = unique_test_root("delegate_empty");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let schema = tool_definitions();
+        let backend: Arc<dyn crate::ChatBackend + Send + Sync> =
+            Arc::new(ScriptedBackend::new(vec![]));
+
+        let mut ctx = ToolContext {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            cwd: &mut cwd,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            workspace_root: &root,
+            home_dir: None,
+            full_tool_schema: Some(&schema),
+            delegate_backend: Some(&backend),
+            delegate_usage: None,
+        };
+
+        let res = execute_tool("delegate", r#"{"task":"   "}"#, &mut ctx).await;
+        assert!(res.is_error);
+        assert!(res.output.contains("`task` must not be empty"));
+    }
+
+    #[tokio::test]
+    async fn delegate_rejects_an_unknown_mode() {
+        let root = unique_test_root("delegate_mode");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let schema = tool_definitions();
+        let backend: Arc<dyn crate::ChatBackend + Send + Sync> =
+            Arc::new(ScriptedBackend::new(vec![]));
+
+        let mut ctx = ToolContext {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            cwd: &mut cwd,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            workspace_root: &root,
+            home_dir: None,
+            full_tool_schema: Some(&schema),
+            delegate_backend: Some(&backend),
+            delegate_usage: None,
+        };
+
+        let res = execute_tool(
+            "delegate",
+            r#"{"task":"do something","mode":"yolo"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(res.is_error);
+        assert!(res.output.contains("invalid `mode`"));
+    }
+
+    #[tokio::test]
+    async fn delegate_edit_mode_can_modify_files_and_reports_them() {
+        let root = unique_test_root("delegate_edit");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("notes.txt");
+        std::fs::write(&file, "alpha\n").unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let schema = tool_definitions();
+        let backend: Arc<dyn crate::ChatBackend + Send + Sync> =
+            Arc::new(ScriptedBackend::new(vec![
+                assistant_tool_call(
+                    "call-1",
+                    "edit_file",
+                    r#"{"path":"notes.txt","old_text":"alpha","new_text":"beta"}"#,
+                ),
+                assistant_text("Replaced alpha with beta in notes.txt."),
+            ]));
+
+        let mut ctx = ToolContext {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            cwd: &mut cwd,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            workspace_root: &root,
+            home_dir: None,
+            full_tool_schema: Some(&schema),
+            delegate_backend: Some(&backend),
+            delegate_usage: None,
+        };
+
+        let res = execute_tool(
+            "delegate",
+            r#"{"task":"rename alpha to beta","mode":"edit"}"#,
+            &mut ctx,
+        )
+        .await;
+
+        assert!(!res.is_error, "delegate must succeed, got: {}", res.output);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "beta\n");
+        assert!(res.output.contains("Files modified by the delegate"));
+        assert!(res.output.contains("notes.txt"));
+    }
+
+    #[tokio::test]
+    async fn delegate_without_a_backend_reports_a_clear_error() {
+        let root = unique_test_root("delegate_nobackend");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let schema = tool_definitions();
+
+        let mut ctx = ToolContext {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            cwd: &mut cwd,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            workspace_root: &root,
+            home_dir: None,
+            full_tool_schema: Some(&schema),
+            delegate_backend: None,
+            delegate_usage: None,
+        };
+
+        let res = execute_tool("delegate", r#"{"task":"anything"}"#, &mut ctx).await;
+        assert!(res.is_error);
+        assert!(res.output.contains("not available"));
     }
 }
