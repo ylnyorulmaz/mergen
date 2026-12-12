@@ -2,6 +2,7 @@ target/
 state.db
 state.db-wal
 state.db-shm
+mergen.toml
 zerohermes.toml
 .planning/
 /tmp/

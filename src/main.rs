@@ -1,9 +1,11 @@
 mod acp;
+mod config;
 mod memory;
 mod skills;
 mod tools;
 mod worktree;
 
+pub(crate) use config::{Config, ResolvedConfig};
 use memory::{Checkpoint, MemoryStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,71 +18,8 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use tools::ToolContext;
 
-const DEFAULT_CONFIG_FILE: &str = "zerohermes.toml";
-const DEFAULT_MAX_OUTPUT_LINES: usize = 40;
-const DEFAULT_MAX_OUTPUT_CHARS: usize = 4000;
-const DEFAULT_MAX_TOOL_ITERATIONS: usize = 20;
 pub(crate) const DEFAULT_PLANNING_DIR: &str = ".planning";
 const RESUME_PROGRESS_TAIL_LINES: usize = 20;
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct Config {
-    pub(crate) api_url: String,
-    #[serde(default)]
-    pub(crate) api_key_env: String,
-    pub(crate) model: String,
-    #[serde(default = "default_max_output_lines")]
-    pub(crate) max_output_lines: usize,
-    #[serde(default = "default_max_output_chars")]
-    pub(crate) max_output_chars: usize,
-    #[serde(default = "default_max_tool_iterations")]
-    pub(crate) max_tool_iterations: usize,
-    #[serde(default = "default_db_path")]
-    pub(crate) db_path: String,
-    #[serde(default = "default_skills_dir")]
-    pub(crate) skills_dir: String,
-    #[serde(default = "default_soul_path")]
-    pub(crate) soul_path: String,
-    #[serde(default = "default_memory_path")]
-    pub(crate) memory_path: String,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct ResolvedConfig {
-    pub(crate) cfg: Config,
-    pub(crate) db_path: PathBuf,
-    pub(crate) skills_dir: PathBuf,
-    pub(crate) soul_path: PathBuf,
-    pub(crate) memory_path: PathBuf,
-}
-
-fn default_max_output_lines() -> usize {
-    DEFAULT_MAX_OUTPUT_LINES
-}
-
-fn default_max_output_chars() -> usize {
-    DEFAULT_MAX_OUTPUT_CHARS
-}
-
-fn default_max_tool_iterations() -> usize {
-    DEFAULT_MAX_TOOL_ITERATIONS
-}
-
-fn default_db_path() -> String {
-    "state.db".to_string()
-}
-
-fn default_skills_dir() -> String {
-    "skills".to_string()
-}
-
-fn default_soul_path() -> String {
-    "SOUL.md".to_string()
-}
-
-fn default_memory_path() -> String {
-    "MEMORY.md".to_string()
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ChatMessage {
@@ -234,7 +173,7 @@ impl SessionTelemetry {
 
     pub(crate) fn format_stats(&self) -> String {
         format!(
-            "Session Telemetry:\n\
+            "Mergen Session Telemetry:\n\
              - User turns:        {}\n\
              - Total LLM turns:   {}\n\
              - Prompt tokens:     {} (cached: {})\n\
@@ -378,7 +317,7 @@ pub(crate) struct LlmClient {
 
 impl LlmClient {
     pub(crate) fn from_config(cfg: &Config, require_api_key_now: bool) -> Result<Self, String> {
-        let (api_key, api_key_error) = resolve_api_key(cfg);
+        let (api_key, api_key_error) = config::resolve_api_key(cfg);
         if require_api_key_now {
             if let Some(err) = api_key_error {
                 return Err(err);
@@ -456,35 +395,6 @@ impl ChatBackend for LlmClient {
     }
 }
 
-fn resolve_api_key(cfg: &Config) -> (Option<String>, Option<String>) {
-    let env_name = cfg.api_key_env.trim();
-    if !env_name.is_empty() {
-        if let Ok(val) = std::env::var(env_name) {
-            if !val.trim().is_empty() {
-                return (Some(val), None);
-            }
-        }
-        if let Ok(fallback) = std::env::var("ZEROHERMES_API_KEY") {
-            if !fallback.trim().is_empty() {
-                return (Some(fallback), None);
-            }
-        }
-        return (
-            None,
-            Some(format!(
-                "environment variable `{env_name}` (configured in `api_key_env`) is not set or empty"
-            )),
-        );
-    }
-
-    if let Ok(fallback) = std::env::var("ZEROHERMES_API_KEY") {
-        if !fallback.trim().is_empty() {
-            return (Some(fallback), None);
-        }
-    }
-    (None, None)
-}
-
 fn chat_completions_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.ends_with("/chat/completions") {
@@ -492,169 +402,6 @@ fn chat_completions_url(base_url: &str) -> String {
     } else {
         format!("{trimmed}/chat/completions")
     }
-}
-
-fn resolve_path_relative_to(base_dir: &Path, raw: &str) -> PathBuf {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base_dir.join(p)
-    }
-}
-
-fn config_search_candidates(
-    cwd: Option<&Path>,
-    exe_dir: Option<&Path>,
-    home_dir: Option<&Path>,
-    xdg_config_home: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(dir) = cwd {
-        candidates.push(dir.join(DEFAULT_CONFIG_FILE));
-    }
-    if let Some(dir) = exe_dir {
-        let p = dir.join(DEFAULT_CONFIG_FILE);
-        if !candidates.contains(&p) {
-            candidates.push(p);
-        }
-    }
-    if let Some(xdg) = xdg_config_home {
-        let p = xdg.join("zerohermes").join(DEFAULT_CONFIG_FILE);
-        if !candidates.contains(&p) {
-            candidates.push(p);
-        }
-    }
-    if let Some(home) = home_dir {
-        let p = home
-            .join(".config")
-            .join("zerohermes")
-            .join(DEFAULT_CONFIG_FILE);
-        if !candidates.contains(&p) {
-            candidates.push(p);
-        }
-    }
-    candidates
-}
-
-fn find_config_path_in(candidates: &[PathBuf]) -> Option<PathBuf> {
-    candidates.iter().find(|p| p.is_file()).cloned()
-}
-
-fn apply_env_overrides(cfg: &mut Config) {
-    if let Ok(url) = std::env::var("ZEROHERMES_API_URL") {
-        if !url.trim().is_empty() {
-            cfg.api_url = url.trim().to_string();
-        }
-    }
-    if let Ok(model) = std::env::var("ZEROHERMES_MODEL") {
-        if !model.trim().is_empty() {
-            cfg.model = model.trim().to_string();
-        }
-    }
-    if let Ok(key_env) = std::env::var("ZEROHERMES_API_KEY_ENV") {
-        if !key_env.trim().is_empty() {
-            cfg.api_key_env = key_env.trim().to_string();
-        }
-    }
-}
-
-fn load_config_from_file(path: &Path) -> Result<ResolvedConfig, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        format!(
-            "failed to read config `{}`: {e}\nHint: copy `zerohermes.toml.example` to `zerohermes.toml`.",
-            path.display()
-        )
-    })?;
-    let mut cfg: Config = toml::from_str(&raw)
-        .map_err(|e| format!("failed to parse `{}`: {e}", path.display()))?;
-    apply_env_overrides(&mut cfg);
-
-    let base_dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-
-    Ok(ResolvedConfig {
-        db_path: resolve_path_relative_to(&base_dir, &cfg.db_path),
-        skills_dir: resolve_path_relative_to(&base_dir, &cfg.skills_dir),
-        soul_path: resolve_path_relative_to(&base_dir, &cfg.soul_path),
-        memory_path: resolve_path_relative_to(&base_dir, &cfg.memory_path),
-        cfg,
-    })
-}
-
-fn discover_and_load_config() -> Result<ResolvedConfig, String> {
-    if let Ok(explicit) = std::env::var("ZEROHERMES_CONFIG") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return load_config_from_file(Path::new(trimmed));
-        }
-    }
-
-    let cwd = std::env::current_dir().ok();
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-
-    let candidates = config_search_candidates(
-        cwd.as_deref(),
-        exe_dir.as_deref(),
-        home_dir.as_deref(),
-        xdg_config_home.as_deref(),
-    );
-
-    if let Some(found) = find_config_path_in(&candidates) {
-        return load_config_from_file(&found);
-    }
-
-    // Optional pure-env fallback when launched from a client like T3 Code with provider env vars only.
-    if let (Ok(api_url), Ok(model)) = (
-        std::env::var("ZEROHERMES_API_URL"),
-        std::env::var("ZEROHERMES_MODEL"),
-    ) {
-        if !api_url.trim().is_empty() && !model.trim().is_empty() {
-            let api_key_env = std::env::var("ZEROHERMES_API_KEY_ENV").unwrap_or_default();
-            let base_dir = home_dir
-                .as_deref()
-                .map(|h| h.join(".config").join("zerohermes"))
-                .or(cwd)
-                .unwrap_or_else(|| PathBuf::from("."));
-            let cfg = Config {
-                api_url: api_url.trim().to_string(),
-                api_key_env: api_key_env.trim().to_string(),
-                model: model.trim().to_string(),
-                max_output_lines: default_max_output_lines(),
-                max_output_chars: default_max_output_chars(),
-                max_tool_iterations: default_max_tool_iterations(),
-                db_path: default_db_path(),
-                skills_dir: default_skills_dir(),
-                soul_path: default_soul_path(),
-                memory_path: default_memory_path(),
-            };
-            return Ok(ResolvedConfig {
-                db_path: resolve_path_relative_to(&base_dir, &cfg.db_path),
-                skills_dir: resolve_path_relative_to(&base_dir, &cfg.skills_dir),
-                soul_path: resolve_path_relative_to(&base_dir, &cfg.soul_path),
-                memory_path: resolve_path_relative_to(&base_dir, &cfg.memory_path),
-                cfg,
-            });
-        }
-    }
-
-    let searched = candidates
-        .iter()
-        .map(|p| format!("  - {}", p.display()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    Err(format!(
-        "could not locate `zerohermes.toml`. Searched:\n{searched}\nHint: copy `zerohermes.toml.example` to one of these paths or set `ZEROHERMES_CONFIG`."
-    ))
 }
 
 /// Assembles the immutable, cache-friendly system prompt prefix:
@@ -668,7 +415,7 @@ pub(crate) fn build_fixed_system_prompt(
     skills_dir: &Path,
 ) -> String {
     let soul = std::fs::read_to_string(soul_path)
-        .unwrap_or_else(|_| "You are ZeroHermes, a concise terminal AI agent.".to_string());
+        .unwrap_or_else(|_| "You are Mergen, a concise terminal AI agent.".to_string());
     let hot_memory = memory::read_hot_memory(memory_path);
     let skills_index = skills::build_skills_index(skills_dir)
         .unwrap_or_else(|e| format!("(failed to index skills: {e})"));
@@ -807,7 +554,7 @@ pub(crate) fn handle_worktrees_command(base_cwd: &Path, active_cwd: &Path) -> St
     };
 
     match worktree::list_worktrees(&root) {
-        Ok(list) if list.is_empty() => "(no active zerohermes worktrees)".to_string(),
+        Ok(list) if list.is_empty() => "(no active mergen worktrees)".to_string(),
         Ok(list) => {
             let active_canon =
                 std::fs::canonicalize(active_cwd).unwrap_or_else(|_| active_cwd.to_path_buf());
@@ -882,7 +629,7 @@ pub(crate) fn handle_worktree_clean_command(
         Ok(Some(wt)) => wt,
         Ok(None) => {
             return format!(
-                "No active `zerohermes/` worktree matched `{target}`. Run `/worktrees` to list active worktrees."
+                "No active `mergen/` worktree matched `{target}`. Run `/worktrees` to list active worktrees."
             );
         }
         Err(e) => return format!("[worktree-clean error] {e}"),
@@ -1162,7 +909,7 @@ fn parse_cli_args(args: &[String]) -> CliMode {
 #[tokio::main]
 async fn main() {
     if let Err(err) = run().await {
-        eprintln!("zerohermes error: {err}");
+        eprintln!("mergen error: {err}");
         std::process::exit(1);
     }
 }
@@ -1173,24 +920,24 @@ async fn run() -> Result<(), String> {
 
     match mode {
         CliMode::Version => {
-            println!("zerohermes {}", env!("CARGO_PKG_VERSION"));
+            println!("mergen {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         CliMode::Help => {
             println!(
-                "ZeroHermes v{}\n\n\
+                "Mergen v{}\n\n\
                  Usage:\n\
-                   zerohermes               Start interactive CLI mode\n\
-                   zerohermes \"<prompt>\"    Run a single one-shot prompt\n\
-                   zerohermes --acp         Run Agent Client Protocol (ACP v1) server over stdio\n\
-                   zerohermes --version     Print version\n\
-                   zerohermes --help        Show this help",
+                   mergen               Start interactive CLI mode\n\
+                   mergen \"<prompt>\"    Run a single one-shot prompt\n\
+                   mergen --acp         Run Agent Client Protocol (ACP v1) server over stdio\n\
+                   mergen --version     Print version\n\
+                   mergen --help        Show this help",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
         }
         CliMode::Acp => {
-            let resolved = discover_and_load_config()?;
+            let resolved = config::discover_and_load_config()?;
             let client: Arc<dyn ChatBackend> =
                 Arc::new(LlmClient::from_config(&resolved.cfg, false)?);
             let memory_store = Arc::new(MemoryStore::open(&resolved.db_path)?);
@@ -1200,7 +947,7 @@ async fn run() -> Result<(), String> {
         CliMode::OneShot(_) | CliMode::Interactive => {}
     }
 
-    let resolved = discover_and_load_config()?;
+    let resolved = config::discover_and_load_config()?;
     let client = LlmClient::from_config(&resolved.cfg, true)?;
     let memory_store = MemoryStore::open(&resolved.db_path)?;
 
@@ -1246,7 +993,7 @@ async fn run() -> Result<(), String> {
     }
 
     eprintln!(
-        "ZeroHermes v{} | model={} | max_output_lines={} | commands: /stats /resume /skills /checkpoints /worktrees /worktree-clean /reset /exit",
+        "Mergen v{} | model={} | max_output_lines={} | commands: /stats /resume /skills /checkpoints /worktrees /worktree-clean /reset /exit",
         env!("CARGO_PKG_VERSION"),
         resolved.cfg.model,
         resolved.cfg.max_output_lines
@@ -1282,7 +1029,7 @@ async fn run() -> Result<(), String> {
 
     loop {
         stdout
-            .write_all(b"\n> ")
+            .write_all(b"\nmergen> ")
             .await
             .map_err(|e| format!("stdout error: {e}"))?;
         stdout
@@ -1440,49 +1187,13 @@ mod tests {
     }
 
     #[test]
-    fn config_discovery_checks_cwd_exe_and_home_config_in_order() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("zerohermes_cfg_discover_{nanos}"));
-        let cwd = root.join("cwd");
-        let exe = root.join("bin");
-        let home = root.join("home");
-        std::fs::create_dir_all(&cwd).unwrap();
-        std::fs::create_dir_all(&exe).unwrap();
-        std::fs::create_dir_all(home.join(".config/zerohermes")).unwrap();
-
-        let candidates = config_search_candidates(Some(&cwd), Some(&exe), Some(&home), None);
-        assert_eq!(candidates.len(), 3);
-        assert!(find_config_path_in(&candidates).is_none());
-
-        // Fallback to ~/.config/zerohermes/zerohermes.toml
-        let home_cfg = home.join(".config/zerohermes/zerohermes.toml");
-        std::fs::write(&home_cfg, "api_url = \"http://localhost\"\nmodel = \"m\"\n").unwrap();
-        assert_eq!(find_config_path_in(&candidates), Some(home_cfg));
-
-        // Executable dir takes precedence over home config
-        let exe_cfg = exe.join("zerohermes.toml");
-        std::fs::write(&exe_cfg, "api_url = \"http://localhost\"\nmodel = \"m\"\n").unwrap();
-        assert_eq!(find_config_path_in(&candidates), Some(exe_cfg));
-
-        // CWD takes highest precedence
-        let cwd_cfg = cwd.join("zerohermes.toml");
-        std::fs::write(&cwd_cfg, "api_url = \"http://localhost\"\nmodel = \"m\"\n").unwrap();
-        assert_eq!(find_config_path_in(&candidates), Some(cwd_cfg));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn fixed_system_prompt_keeps_order_soul_memory_skills() {
         let prompt = build_fixed_system_prompt(
             Path::new("SOUL.md"),
             Path::new("MEMORY.md"),
             Path::new("skills"),
         );
-        let soul_idx = prompt.find("ZeroHermes").expect("soul present");
+        let soul_idx = prompt.find("Mergen").expect("soul present");
         let mem_idx = prompt.find("# Hot Memory (MEMORY.md)").expect("memory present");
         let skills_idx = prompt.find("# Skills Index").expect("skills present");
         assert!(soul_idx < mem_idx && mem_idx < skills_idx);
@@ -1595,7 +1306,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let planning_dir = std::env::temp_dir().join(format!("zerohermes_resume_test_{nanos}"));
+        let planning_dir = std::env::temp_dir().join(format!("mergen_resume_test_{nanos}"));
         std::fs::create_dir_all(&planning_dir).expect("mkdir");
         std::fs::write(
             planning_dir.join("task_plan.md"),
@@ -1624,12 +1335,12 @@ mod tests {
     #[test]
     fn worktree_cli_commands_parse_and_degrade_gracefully_outside_git() {
         assert_eq!(
-            parse_worktree_clean_args("/worktree-clean zerohermes/foo-1234"),
-            Ok(("zerohermes/foo-1234".to_string(), false))
+            parse_worktree_clean_args("/worktree-clean mergen/foo-1234"),
+            Ok(("mergen/foo-1234".to_string(), false))
         );
         assert_eq!(
-            parse_worktree_clean_args("/worktree-clean zerohermes/foo-1234 --force"),
-            Ok(("zerohermes/foo-1234".to_string(), true))
+            parse_worktree_clean_args("/worktree-clean mergen/foo-1234 --force"),
+            Ok(("mergen/foo-1234".to_string(), true))
         );
         assert_eq!(
             parse_worktree_clean_args("/worktree-clean --force /tmp/wt"),
@@ -1641,7 +1352,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let non_git = std::env::temp_dir().join(format!("zerohermes_cli_nongit_{nanos}"));
+        let non_git = std::env::temp_dir().join(format!("mergen_cli_nongit_{nanos}"));
         std::fs::create_dir_all(&non_git).expect("mkdir");
 
         let list_msg = handle_worktrees_command(&non_git, &non_git);
@@ -1649,7 +1360,7 @@ mod tests {
 
         let mut active = non_git.clone();
         let clean_msg =
-            handle_worktree_clean_command("/worktree-clean zerohermes/x", &non_git, &mut active);
+            handle_worktree_clean_command("/worktree-clean mergen/x", &non_git, &mut active);
         assert!(clean_msg.contains("Not a Git repository"));
 
         let _ = std::fs::remove_dir_all(&non_git);

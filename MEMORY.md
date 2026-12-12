@@ -15,5 +15,5 @@
 
 ## Active Environment Notes
 - Workspace root: current working directory
-- Config file: `zerohermes.toml` (ignored by git)
+- Config file: `mergen.toml` (ignored by git)
 - State database: `state.db` (SQLite WAL + FTS5, ignored by git)

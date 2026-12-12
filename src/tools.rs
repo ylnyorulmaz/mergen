@@ -204,7 +204,7 @@ pub fn tool_definitions() -> Value {
                         },
                         "use_worktree": {
                             "type": "boolean",
-                            "description": "Optional (default false). When true inside a Git repo, creates an isolated git worktree branch (zerohermes/<slug>-<id>) and switches tool execution cwd to it."
+                            "description": "Optional (default false). When true inside a Git repo, creates an isolated git worktree branch (mergen/<slug>-<id>) and switches tool execution cwd to it."
                         }
                     },
                     "required": ["task", "plan_markdown"]
@@ -619,7 +619,7 @@ fn offload_to_temp_file(content: &str) -> Result<std::path::PathBuf, String> {
         .unwrap_or(0);
     let seq = OFFLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "zerohermes_out_{}_{}_{}.log",
+        "mergen_out_{}_{}_{}.log",
         std::process::id(),
         ts,
         seq
@@ -973,7 +973,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp_root = std::env::temp_dir().join(format!("zerohermes_cp_test_{nanos}"));
+        let tmp_root = std::env::temp_dir().join(format!("mergen_cp_test_{nanos}"));
         let skills_dir = tmp_root.join("skills");
         let planning_dir = tmp_root.join(".planning");
         let store = MemoryStore::open_in_memory().expect("in-memory store");
@@ -1027,7 +1027,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp_root = std::env::temp_dir().join(format!("zerohermes_skill_usage_test_{nanos}"));
+        let tmp_root = std::env::temp_dir().join(format!("mergen_skill_usage_test_{nanos}"));
         let skills_dir = tmp_root.join("skills");
         let planning_dir = tmp_root.join(".planning");
         let store = MemoryStore::open_in_memory().expect("in-memory store");
@@ -1067,7 +1067,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp_root = std::env::temp_dir().join(format!("zerohermes_cwd_test_{nanos}"));
+        let tmp_root = std::env::temp_dir().join(format!("mergen_cwd_test_{nanos}"));
         std::fs::create_dir_all(&tmp_root).expect("create tmp_root");
         let skills_dir = tmp_root.join("skills");
         let planning_dir = tmp_root.join(".planning");
@@ -1112,7 +1112,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "zerohermes_tools_git_{tag}_{}_{}",
+            "mergen_tools_git_{tag}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -1132,8 +1132,8 @@ mod tests {
             );
         };
         run(&["init"]);
-        run(&["config", "user.email", "test@zerohermes.local"]);
-        run(&["config", "user.name", "ZeroHermes Test"]);
+        run(&["config", "user.email", "test@mergen.local"]);
+        run(&["config", "user.name", "Mergen Test"]);
         std::fs::write(dir.join("app.txt"), "v1\n").expect("write app.txt");
         run(&["add", "app.txt"]);
         run(&["commit", "-m", "initial commit"]);
@@ -1146,8 +1146,8 @@ mod tests {
         let db_path = repo
             .parent()
             .unwrap()
-            .join(format!("zerohermes_iso_state_{}.db", std::process::id()));
-        let skills_dir = repo.parent().unwrap().join("zerohermes_iso_skills");
+            .join(format!("mergen_iso_state_{}.db", std::process::id()));
+        let skills_dir = repo.parent().unwrap().join("mergen_iso_skills");
         let planning_dir = repo.join(".planning");
         let store = MemoryStore::open(&db_path).expect("open sqlite state.db");
 
@@ -1221,7 +1221,7 @@ mod tests {
             .worktree_branch
             .clone()
             .expect("worktree_branch saved");
-        assert!(branch.starts_with("zerohermes/refactor-core-module-"));
+        assert!(branch.starts_with("mergen/refactor-core-module-"));
 
         // 5. Complete checkpoint -> must include compact worktree summary
         let upd_res = execute_tool(
@@ -1256,7 +1256,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let non_git = std::env::temp_dir().join(format!("zerohermes_nongit_cp_{nanos}"));
+        let non_git = std::env::temp_dir().join(format!("mergen_nongit_cp_{nanos}"));
         std::fs::create_dir_all(&non_git).expect("mkdir");
         let skills_dir = non_git.join("skills");
         let planning_dir = non_git.join(".planning");

@@ -3,8 +3,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const WORKTREE_BRANCH_PREFIX: &str = "zerohermes/";
-const WORKTREES_TEMP_SUBDIR: &str = "zerohermes-worktrees";
+const WORKTREE_BRANCH_PREFIX: &str = "mergen/";
+const WORKTREES_TEMP_SUBDIR: &str = "mergen-worktrees";
 const MAX_SLUG_LEN: usize = 36;
 const MAX_SUMMARY_LINES: usize = 40;
 const MAX_SUMMARY_CHARS: usize = 2000;
@@ -111,7 +111,7 @@ pub fn sanitize_slug(raw: &str) -> String {
 }
 
 /// Returns the isolated planning directory paired with a worktree path.
-/// Placed as a sibling under `<temp_dir>/zerohermes-worktrees/` so neither the main working tree
+/// Placed as a sibling under `<temp_dir>/mergen-worktrees/` so neither the main working tree
 /// nor the isolated worktree's `git status` is polluted by `.planning/` files.
 pub fn planning_dir_for_worktree(worktree_path: &Path) -> PathBuf {
     let name = worktree_path
@@ -143,8 +143,8 @@ fn is_primary_branch(branch: &str) -> bool {
 }
 
 /// Creates an isolated Git worktree for a task:
-/// - Branch: `zerohermes/<sanitized-slug>-<short-id>`
-/// - Directory: `<temp_dir>/zerohermes-worktrees/<repo_name>-<short-id>`
+/// - Branch: `mergen/<sanitized-slug>-<short-id>`
+/// - Directory: `<temp_dir>/mergen-worktrees/<repo_name>-<short-id>`
 /// Never mutates the user's primary branch or uncommitted files in `repo_root`.
 pub fn create_worktree(repo_root_path: &Path, task_slug: &str) -> Result<WorktreeInfo, String> {
     let root = repo_root(repo_root_path)?;
@@ -270,7 +270,7 @@ fn clip_summary(raw: &str) -> String {
     )
 }
 
-/// Lists active worktrees belonging to `repo_root`, strictly filtered to `zerohermes/` branches.
+/// Lists active worktrees belonging to `repo_root`, strictly filtered to `mergen/` branches.
 pub fn list_worktrees(repo_root_path: &Path) -> Result<Vec<WorktreeInfo>, String> {
     let root = repo_root(repo_root_path)?;
     let stdout = run_git(&root, &["worktree", "list", "--porcelain"])?;
@@ -333,7 +333,7 @@ pub fn is_worktree_dirty(worktree_path: &Path) -> Result<bool, String> {
     Ok(!out.trim().is_empty())
 }
 
-/// Finds a managed `zerohermes/` worktree by either branch name or directory path.
+/// Finds a managed `mergen/` worktree by either branch name or directory path.
 pub fn find_managed_worktree(
     repo_root_path: &Path,
     path_or_branch: &str,
@@ -364,8 +364,8 @@ pub fn find_managed_worktree(
     Ok(None)
 }
 
-/// Safely removes a managed `zerohermes/` worktree.
-/// - Refuses to remove the primary repository or any non-`zerohermes/` branch/worktree.
+/// Safely removes a managed `mergen/` worktree.
+/// - Refuses to remove the primary repository or any non-`mergen/` branch/worktree.
 /// - Refuses to remove a dirty worktree (modified/staged/untracked files) unless `force == true`.
 pub fn remove_worktree(
     repo_root_path: &Path,
@@ -388,7 +388,7 @@ pub fn remove_worktree(
 
     let Some(wt) = matched else {
         return Err(format!(
-            "refusing to remove `{}`: not an active `zerohermes/` worktree for `{}`",
+            "refusing to remove `{}`: not an active `mergen/` worktree for `{}`",
             worktree_path.display(),
             root.display()
         ));
@@ -396,7 +396,7 @@ pub fn remove_worktree(
 
     if is_primary_branch(&wt.branch) || !wt.branch.starts_with(WORKTREE_BRANCH_PREFIX) {
         return Err(format!(
-            "refusing to remove protected or non-zerohermes branch `{}`",
+            "refusing to remove protected or non-mergen branch `{}`",
             wt.branch
         ));
     }
@@ -426,7 +426,7 @@ pub fn remove_worktree(
     }
 
     // Best-effort branch cleanup: safe `-d` when not forced (preserves unmerged commits),
-    // `-D` only when forced, and strictly scoped to `zerohermes/` branches.
+    // `-D` only when forced, and strictly scoped to `mergen/` branches.
     if wt.branch.starts_with(WORKTREE_BRANCH_PREFIX) && !is_primary_branch(&wt.branch) {
         let flag = if force { "-D" } else { "-d" };
         let _ = Command::new("git")
@@ -478,14 +478,14 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "zerohermes_wt_unit_{tag}_{}_{}",
+            "mergen_wt_unit_{tag}_{}_{}",
             std::process::id(),
             nanos
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
         run_git(&dir, &["init"]).expect("git init");
-        run_git(&dir, &["config", "user.email", "test@zerohermes.local"]).expect("git email");
-        run_git(&dir, &["config", "user.name", "ZeroHermes Test"]).expect("git name");
+        run_git(&dir, &["config", "user.email", "test@mergen.local"]).expect("git email");
+        run_git(&dir, &["config", "user.name", "Mergen Test"]).expect("git name");
         std::fs::write(dir.join("README.md"), "# Temp Repo\n").expect("write readme");
         run_git(&dir, &["add", "README.md"]).expect("git add");
         run_git(&dir, &["commit", "-m", "init"]).expect("git commit");
@@ -508,7 +508,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let non_git = std::env::temp_dir().join(format!("zerohermes_nongit_{nanos}"));
+        let non_git = std::env::temp_dir().join(format!("mergen_nongit_{nanos}"));
         std::fs::create_dir_all(&non_git).expect("mkdir");
 
         assert!(!is_git_repo(&non_git));
@@ -525,11 +525,11 @@ mod tests {
         assert_eq!(repo_root(&repo).expect("repo_root"), repo);
 
         let wt = create_worktree(&repo, "Refactor Parser!").expect("create_worktree");
-        assert!(wt.branch.starts_with("zerohermes/refactor-parser-"));
+        assert!(wt.branch.starts_with("mergen/refactor-parser-"));
         assert!(wt.path.is_dir());
         assert!(wt.path.starts_with(std::env::temp_dir().join(WORKTREES_TEMP_SUBDIR)));
 
-        // List returns only zerohermes/ worktrees
+        // List returns only mergen/ worktrees
         let listed = list_worktrees(&repo).expect("list_worktrees");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].branch, wt.branch);

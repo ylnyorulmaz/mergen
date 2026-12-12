@@ -1,0 +1,448 @@
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+pub(crate) const DEFAULT_CONFIG_FILE: &str = "mergen.toml";
+const LEGACY_CONFIG_FILE: &str = "zerohermes.toml";
+const CONFIG_DIR_NAME: &str = "mergen";
+const LEGACY_CONFIG_DIR_NAME: &str = "zerohermes";
+
+const DEFAULT_MAX_OUTPUT_LINES: usize = 40;
+const DEFAULT_MAX_OUTPUT_CHARS: usize = 4000;
+const DEFAULT_MAX_TOOL_ITERATIONS: usize = 20;
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Config {
+    pub(crate) api_url: String,
+    #[serde(default)]
+    pub(crate) api_key_env: String,
+    pub(crate) model: String,
+    #[serde(default = "default_max_output_lines")]
+    pub(crate) max_output_lines: usize,
+    #[serde(default = "default_max_output_chars")]
+    pub(crate) max_output_chars: usize,
+    #[serde(default = "default_max_tool_iterations")]
+    pub(crate) max_tool_iterations: usize,
+    #[serde(default = "default_db_path")]
+    pub(crate) db_path: String,
+    #[serde(default = "default_skills_dir")]
+    pub(crate) skills_dir: String,
+    #[serde(default = "default_soul_path")]
+    pub(crate) soul_path: String,
+    #[serde(default = "default_memory_path")]
+    pub(crate) memory_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedConfig {
+    pub(crate) cfg: Config,
+    pub(crate) db_path: PathBuf,
+    pub(crate) skills_dir: PathBuf,
+    pub(crate) soul_path: PathBuf,
+    pub(crate) memory_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiscoveredConfig {
+    pub(crate) path: PathBuf,
+    pub(crate) is_legacy: bool,
+}
+
+fn default_max_output_lines() -> usize {
+    DEFAULT_MAX_OUTPUT_LINES
+}
+
+fn default_max_output_chars() -> usize {
+    DEFAULT_MAX_OUTPUT_CHARS
+}
+
+fn default_max_tool_iterations() -> usize {
+    DEFAULT_MAX_TOOL_ITERATIONS
+}
+
+fn default_db_path() -> String {
+    "state.db".to_string()
+}
+
+fn default_skills_dir() -> String {
+    "skills".to_string()
+}
+
+fn default_soul_path() -> String {
+    "SOUL.md".to_string()
+}
+
+fn default_memory_path() -> String {
+    "MEMORY.md".to_string()
+}
+
+fn read_env_with_legacy_lookup<F>(
+    primary: &str,
+    legacy: &str,
+    mut lookup: F,
+) -> Option<(String, bool)>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(val) = lookup(primary) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some((trimmed.to_string(), false));
+        }
+    }
+    if let Some(val) = lookup(legacy) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some((trimmed.to_string(), true));
+        }
+    }
+    None
+}
+
+pub(crate) fn env_with_legacy(primary: &str, legacy: &str) -> Option<String> {
+    let (val, is_legacy) =
+        read_env_with_legacy_lookup(primary, legacy, |k| std::env::var(k).ok())?;
+    if is_legacy {
+        eprintln!(
+            "[deprecation] Environment variable `{legacy}` is deprecated; please migrate to `{primary}`."
+        );
+    }
+    Some(val)
+}
+
+pub(crate) fn resolve_api_key(cfg: &Config) -> (Option<String>, Option<String>) {
+    let env_name = cfg.api_key_env.trim();
+    if !env_name.is_empty() {
+        if let Ok(val) = std::env::var(env_name) {
+            if !val.trim().is_empty() {
+                return (Some(val), None);
+            }
+        }
+        if let Some(fallback) = env_with_legacy("MERGEN_API_KEY", "ZEROHERMES_API_KEY") {
+            return (Some(fallback), None);
+        }
+        return (
+            None,
+            Some(format!(
+                "environment variable `{env_name}` (configured in `api_key_env`) is not set or empty"
+            )),
+        );
+    }
+
+    if let Some(fallback) = env_with_legacy("MERGEN_API_KEY", "ZEROHERMES_API_KEY") {
+        return (Some(fallback), None);
+    }
+    (None, None)
+}
+
+fn resolve_path_relative_to(base_dir: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+fn config_search_candidates_for(
+    file_name: &str,
+    dir_name: &str,
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = cwd {
+        candidates.push(dir.join(file_name));
+    }
+    if let Some(dir) = exe_dir {
+        let p = dir.join(file_name);
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    if let Some(xdg) = xdg_config_home {
+        let p = xdg.join(dir_name).join(file_name);
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    if let Some(home) = home_dir {
+        let p = home.join(".config").join(dir_name).join(file_name);
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    candidates
+}
+
+pub(crate) fn config_search_candidates(
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    config_search_candidates_for(
+        DEFAULT_CONFIG_FILE,
+        CONFIG_DIR_NAME,
+        cwd,
+        exe_dir,
+        home_dir,
+        xdg_config_home,
+    )
+}
+
+pub(crate) fn legacy_config_search_candidates(
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    config_search_candidates_for(
+        LEGACY_CONFIG_FILE,
+        LEGACY_CONFIG_DIR_NAME,
+        cwd,
+        exe_dir,
+        home_dir,
+        xdg_config_home,
+    )
+}
+
+pub(crate) fn find_config_with_fallback(
+    primary_candidates: &[PathBuf],
+    legacy_candidates: &[PathBuf],
+) -> Option<DiscoveredConfig> {
+    if let Some(found) = primary_candidates.iter().find(|p| p.is_file()) {
+        return Some(DiscoveredConfig {
+            path: found.clone(),
+            is_legacy: false,
+        });
+    }
+    if let Some(found) = legacy_candidates.iter().find(|p| p.is_file()) {
+        return Some(DiscoveredConfig {
+            path: found.clone(),
+            is_legacy: true,
+        });
+    }
+    None
+}
+
+fn apply_env_overrides(cfg: &mut Config) {
+    if let Some(url) = env_with_legacy("MERGEN_API_URL", "ZEROHERMES_API_URL") {
+        cfg.api_url = url;
+    }
+    if let Some(model) = env_with_legacy("MERGEN_MODEL", "ZEROHERMES_MODEL") {
+        cfg.model = model;
+    }
+    if let Some(key_env) = env_with_legacy("MERGEN_API_KEY_ENV", "ZEROHERMES_API_KEY_ENV") {
+        cfg.api_key_env = key_env;
+    }
+}
+
+fn load_config_from_file(path: &Path) -> Result<ResolvedConfig, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "failed to read config `{}`: {e}\nHint: copy `mergen.toml.example` to `mergen.toml`.",
+            path.display()
+        )
+    })?;
+    let mut cfg: Config = toml::from_str(&raw)
+        .map_err(|e| format!("failed to parse `{}`: {e}", path.display()))?;
+    apply_env_overrides(&mut cfg);
+
+    let base_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    Ok(ResolvedConfig {
+        db_path: resolve_path_relative_to(&base_dir, &cfg.db_path),
+        skills_dir: resolve_path_relative_to(&base_dir, &cfg.skills_dir),
+        soul_path: resolve_path_relative_to(&base_dir, &cfg.soul_path),
+        memory_path: resolve_path_relative_to(&base_dir, &cfg.memory_path),
+        cfg,
+    })
+}
+
+pub(crate) fn discover_and_load_config() -> Result<ResolvedConfig, String> {
+    if let Some(explicit) = env_with_legacy("MERGEN_CONFIG", "ZEROHERMES_CONFIG") {
+        let path = Path::new(&explicit);
+        if path.file_name().and_then(|n| n.to_str()) == Some(LEGACY_CONFIG_FILE) {
+            eprintln!(
+                "[deprecation] Loaded legacy config `{}`. Please migrate to `mergen.toml`.",
+                path.display()
+            );
+        }
+        return load_config_from_file(path);
+    }
+
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let primary_candidates = config_search_candidates(
+        cwd.as_deref(),
+        exe_dir.as_deref(),
+        home_dir.as_deref(),
+        xdg_config_home.as_deref(),
+    );
+    let legacy_candidates = legacy_config_search_candidates(
+        cwd.as_deref(),
+        exe_dir.as_deref(),
+        home_dir.as_deref(),
+        xdg_config_home.as_deref(),
+    );
+
+    if let Some(found) = find_config_with_fallback(&primary_candidates, &legacy_candidates) {
+        if found.is_legacy {
+            eprintln!(
+                "[deprecation] Loaded legacy config `{}`. Please rename or migrate to `mergen.toml` (or `~/.config/mergen/mergen.toml`).",
+                found.path.display()
+            );
+        }
+        return load_config_from_file(&found.path);
+    }
+
+    // Optional pure-env fallback when launched from a client like T3 Code with provider env vars only.
+    if let (Some(api_url), Some(model)) = (
+        env_with_legacy("MERGEN_API_URL", "ZEROHERMES_API_URL"),
+        env_with_legacy("MERGEN_MODEL", "ZEROHERMES_MODEL"),
+    ) {
+        let api_key_env =
+            env_with_legacy("MERGEN_API_KEY_ENV", "ZEROHERMES_API_KEY_ENV").unwrap_or_default();
+        let base_dir = home_dir
+            .as_deref()
+            .map(|h| h.join(".config").join(CONFIG_DIR_NAME))
+            .or(cwd)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let cfg = Config {
+            api_url,
+            api_key_env,
+            model,
+            max_output_lines: default_max_output_lines(),
+            max_output_chars: default_max_output_chars(),
+            max_tool_iterations: default_max_tool_iterations(),
+            db_path: default_db_path(),
+            skills_dir: default_skills_dir(),
+            soul_path: default_soul_path(),
+            memory_path: default_memory_path(),
+        };
+        return Ok(ResolvedConfig {
+            db_path: resolve_path_relative_to(&base_dir, &cfg.db_path),
+            skills_dir: resolve_path_relative_to(&base_dir, &cfg.skills_dir),
+            soul_path: resolve_path_relative_to(&base_dir, &cfg.soul_path),
+            memory_path: resolve_path_relative_to(&base_dir, &cfg.memory_path),
+            cfg,
+        });
+    }
+
+    let searched = primary_candidates
+        .iter()
+        .map(|p| format!("  - {}", p.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(format!(
+        "could not locate `mergen.toml`. Searched:\n{searched}\nHint: copy `mergen.toml.example` to one of these paths or set `MERGEN_CONFIG`."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn config_discovery_checks_mergen_order_and_falls_back_to_legacy() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("mergen_cfg_discover_{nanos}"));
+        let cwd = root.join("cwd");
+        let exe = root.join("bin");
+        let home = root.join("home");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&exe).unwrap();
+        std::fs::create_dir_all(home.join(".config/mergen")).unwrap();
+        std::fs::create_dir_all(home.join(".config/zerohermes")).unwrap();
+
+        let primary = config_search_candidates(Some(&cwd), Some(&exe), Some(&home), None);
+        let legacy = legacy_config_search_candidates(Some(&cwd), Some(&exe), Some(&home), None);
+        assert_eq!(primary.len(), 3);
+        assert_eq!(legacy.len(), 3);
+        assert!(find_config_with_fallback(&primary, &legacy).is_none());
+
+        // Legacy zerohermes.toml is used only when no mergen.toml exists anywhere.
+        let legacy_cwd_cfg = cwd.join("zerohermes.toml");
+        std::fs::write(&legacy_cwd_cfg, "api_url = \"http://localhost\"\nmodel = \"m\"\n")
+            .unwrap();
+        assert_eq!(
+            find_config_with_fallback(&primary, &legacy),
+            Some(DiscoveredConfig {
+                path: legacy_cwd_cfg,
+                is_legacy: true
+            })
+        );
+
+        // As soon as ~/.config/mergen/mergen.toml exists, it takes precedence over legacy config.
+        let home_cfg = home.join(".config/mergen/mergen.toml");
+        std::fs::write(&home_cfg, "api_url = \"http://localhost\"\nmodel = \"m\"\n").unwrap();
+        assert_eq!(
+            find_config_with_fallback(&primary, &legacy),
+            Some(DiscoveredConfig {
+                path: home_cfg,
+                is_legacy: false
+            })
+        );
+
+        // Executable dir takes precedence over home config
+        let exe_cfg = exe.join("mergen.toml");
+        std::fs::write(&exe_cfg, "api_url = \"http://localhost\"\nmodel = \"m\"\n").unwrap();
+        assert_eq!(
+            find_config_with_fallback(&primary, &legacy),
+            Some(DiscoveredConfig {
+                path: exe_cfg,
+                is_legacy: false
+            })
+        );
+
+        // CWD takes highest precedence
+        let cwd_cfg = cwd.join("mergen.toml");
+        std::fs::write(&cwd_cfg, "api_url = \"http://localhost\"\nmodel = \"m\"\n").unwrap();
+        assert_eq!(
+            find_config_with_fallback(&primary, &legacy),
+            Some(DiscoveredConfig {
+                path: cwd_cfg,
+                is_legacy: false
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn env_lookup_prefers_mergen_and_falls_back_to_legacy_prefix() {
+        let mut vars: HashMap<&str, &str> = HashMap::new();
+        vars.insert("ZEROHERMES_MODEL", "legacy-model");
+        assert_eq!(
+            read_env_with_legacy_lookup("MERGEN_MODEL", "ZEROHERMES_MODEL", |k| {
+                vars.get(k).map(|v| (*v).to_string())
+            }),
+            Some(("legacy-model".to_string(), true))
+        );
+
+        vars.insert("MERGEN_MODEL", "mergen-model");
+        assert_eq!(
+            read_env_with_legacy_lookup("MERGEN_MODEL", "ZEROHERMES_MODEL", |k| {
+                vars.get(k).map(|v| (*v).to_string())
+            }),
+            Some(("mergen-model".to_string(), false))
+        );
+    }
+}

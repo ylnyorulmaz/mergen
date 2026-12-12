@@ -221,8 +221,8 @@ fn handle_initialize() -> Value {
     json!({
         "protocolVersion": 1,
         "agentInfo": {
-            "name": "zerohermes",
-            "title": "ZeroHermes",
+            "name": "mergen",
+            "title": "Mergen",
             "version": env!("CARGO_PKG_VERSION")
         },
         "agentCapabilities": {
@@ -835,11 +835,11 @@ fn available_commands_update(session_id: &str) -> Value {
                     },
                     {
                         "name": "worktrees",
-                        "description": "List active zerohermes git worktrees with branch name and path"
+                        "description": "List active mergen git worktrees with branch name and path"
                     },
                     {
                         "name": "worktree-clean",
-                        "description": "Safely remove a finished or discarded zerohermes worktree (/worktree-clean <path-or-branch> [--force])"
+                        "description": "Safely remove a finished or discarded mergen worktree (/worktree-clean <path-or-branch> [--force])"
                     },
                     {
                         "name": "resume",
@@ -949,7 +949,7 @@ mod tests {
         let memory_path = tmp_root.join("MEMORY.md");
         let db_path = tmp_root.join("state.db");
         std::fs::create_dir_all(&skills_dir).expect("create skills dir");
-        std::fs::write(&soul_path, "You are ZeroHermes test agent.").expect("write soul");
+        std::fs::write(&soul_path, "You are Mergen test agent.").expect("write soul");
         std::fs::write(&memory_path, "# Hot Memory\n- test fact").expect("write memory");
 
         let cfg = Config {
@@ -1010,7 +1010,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp_root = std::env::temp_dir().join(format!("zerohermes_acp_test_{nanos}"));
+        let tmp_root = std::env::temp_dir().join(format!("mergen_acp_test_{nanos}"));
         std::fs::create_dir_all(&tmp_root).unwrap();
 
         let runtime = build_test_runtime(&tmp_root, Arc::new(MockBackend::new(vec![])));
@@ -1071,7 +1071,7 @@ mod tests {
         let init_resp: Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(init_resp["id"], 1);
         assert_eq!(init_resp["result"]["protocolVersion"], 1);
-        assert_eq!(init_resp["result"]["agentInfo"]["name"], "zerohermes");
+        assert_eq!(init_resp["result"]["agentInfo"]["name"], "mergen");
         assert_eq!(init_resp["result"]["agentInfo"]["version"], "0.4.0");
         assert!(init_resp["result"]["agentCapabilities"]["promptCapabilities"].is_object());
 
@@ -1206,7 +1206,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp_root = std::env::temp_dir().join(format!("zerohermes_acp_tool_test_{nanos}"));
+        let tmp_root = std::env::temp_dir().join(format!("mergen_acp_tool_test_{nanos}"));
         std::fs::create_dir_all(&tmp_root).unwrap();
         std::fs::write(tmp_root.join("note.txt"), "hello from session cwd\n").unwrap();
 
@@ -1357,7 +1357,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp_root = std::env::temp_dir().join(format!("zerohermes_acp_cancel_test_{nanos}"));
+        let tmp_root = std::env::temp_dir().join(format!("mergen_acp_cancel_test_{nanos}"));
         std::fs::create_dir_all(&tmp_root).unwrap();
 
         let slow_mock = Arc::new(
@@ -1452,7 +1452,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp_root = std::env::temp_dir().join(format!("zerohermes_acp_hygiene_test_{nanos}"));
+        let tmp_root = std::env::temp_dir().join(format!("mergen_acp_hygiene_test_{nanos}"));
         std::fs::create_dir_all(&tmp_root).unwrap();
 
         let runtime = build_test_runtime(&tmp_root, Arc::new(MockBackend::new(vec![])));
@@ -1487,7 +1487,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let base_tmp = std::env::temp_dir().join(format!(
-            "zerohermes_acp_wt_test_{}_{}",
+            "mergen_acp_wt_test_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -1509,8 +1509,8 @@ mod tests {
             );
         };
         git(&["init"]);
-        git(&["config", "user.email", "test@zerohermes.local"]);
-        git(&["config", "user.name", "ZeroHermes Test"]);
+        git(&["config", "user.email", "test@mergen.local"]);
+        git(&["config", "user.name", "Mergen Test"]);
         std::fs::write(repo.join("marker.txt"), "main tree\n").unwrap();
         git(&["add", "marker.txt"]);
         git(&["commit", "-m", "init"]);

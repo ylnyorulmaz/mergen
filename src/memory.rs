@@ -622,7 +622,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let db_path = std::env::temp_dir().join(format!("zerohermes_legacy_migrate_{nanos}.db"));
+        let db_path = std::env::temp_dir().join(format!("mergen_legacy_migrate_{nanos}.db"));
 
         // Create a pre-v0.4 database without worktree_path / worktree_branch columns
         {
@@ -656,18 +656,18 @@ mod tests {
             .create_checkpoint_with_worktree(
                 "isolated task",
                 "initialized",
-                Some("/tmp/zerohermes-worktrees/repo-1234abcd"),
-                Some("zerohermes/isolated-task-1234abcd"),
+                Some("/tmp/mergen-worktrees/repo-1234abcd"),
+                Some("mergen/isolated-task-1234abcd"),
             )
             .expect("create worktree checkpoint");
         let fetched = store.get_checkpoint(id).expect("get").expect("present");
         assert_eq!(
             fetched.worktree_path.as_deref(),
-            Some("/tmp/zerohermes-worktrees/repo-1234abcd")
+            Some("/tmp/mergen-worktrees/repo-1234abcd")
         );
         assert_eq!(
             fetched.worktree_branch.as_deref(),
-            Some("zerohermes/isolated-task-1234abcd")
+            Some("mergen/isolated-task-1234abcd")
         );
 
         let _ = std::fs::remove_file(&db_path);

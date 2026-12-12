@@ -270,7 +270,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("zerohermes_skills_test_{tag}_{nanos}"))
+        std::env::temp_dir().join(format!("mergen_skills_test_{tag}_{nanos}"))
     }
 
     #[test]

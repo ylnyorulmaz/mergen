@@ -1,5 +1,5 @@
-# ZeroHermes Configuration
-# Copy this file to `zerohermes.toml` and export the referenced API key env var.
+# Mergen Configuration
+# Copy this file to `mergen.toml` and export the referenced API key env var.
 
 # OpenAI-compatible base URL or full /chat/completions endpoint.
 # Examples:
