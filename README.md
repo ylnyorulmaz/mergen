@@ -23,6 +23,10 @@ Most agent frameworks trade away speed, cost efficiency, and inspectability for 
   - On interactive startup, `state.db` is checked for `in_progress` checkpoints and prints a concise recovery notice; `/resume` loads the latest `in_progress` checkpoint + `.planning/task_plan.md` into the user turn without mutating the fixed system prompt prefix.
 - **Loop Breaker / Repeated Error Guard (v0.2):**
   - Inside the Reason → Act → Observe loop, if the exact same `(tool_name, arguments)` fails 2 times in a row OR any tool returns an error 3 times consecutively, execution aborts immediately with a diagnostic message instead of burning tokens.
+- **Agent Client Protocol (ACP v1) Stdio Mode (v0.3):**
+  - Run `zerohermes --acp` to speak newline-delimited JSON-RPC 2.0 over stdio (`initialize`, `session/new`, `session/prompt`, `session/cancel`, plus `session/update` notifications for `available_commands_update`, `tool_call`, `tool_call_update`, and `agent_message_chunk`).
+  - Strict stdout hygiene: only valid JSON-RPC 2.0 frames are emitted to `stdout`; all diagnostics go to `stderr`.
+  - Session-scoped `cwd` for `bash_exec`, `read_file`, `write_file`, and `.planning/` checkpoints, sharing the exact same Reason → Act → Observe engine as CLI mode.
 - **Runtime Safety Guard:**
   - Destructive shell commands (e.g., `rm -rf /`, `mkfs`, `dd if=`, block device overwrites, fork bombs) are blocked in Rust before `bash` is ever spawned.
 
@@ -37,10 +41,11 @@ zerohermes/
 ├── skills/                  # Self-evolving executable bash skills (indexed by 1-line # comment)
 ├── .planning/               # Runtime task_plan.md & progress.md for multi-step tasks (gitignored)
 └── src/
-    ├── main.rs              # Config, OpenAI client, telemetry, loop breaker, fixed prefix, CLI + /stats /resume
+    ├── main.rs              # Config discovery, OpenAI client, shared turn runner, telemetry, loop breaker, CLI + --acp entry
+    ├── acp.rs               # ACP v1 stdio JSON-RPC 2.0 server (sessions, slash commands, tool_call updates, cancel)
     ├── memory.rs            # MEMORY.md reader + SQLite WAL/FTS5 memories, checkpoints & skill_usage store
     ├── skills.rs            # 1-line skill indexer, usage-annotated /skills formatter, sanitized save_skill (bash -n)
-    └── tools.rs             # Tool schemas & executors (bash/file/memory/skills/checkpoints) + safety guard + clipping
+    └── tools.rs             # CWD-scoped tool schemas & executors (bash/file/memory/skills/checkpoints) + safety guard + clipping
 ```
 
 ## Quickstart
@@ -69,3 +74,24 @@ zerohermes/
    - `/checkpoints` — Show recent task checkpoints from `state.db`
    - `/reset` — Clear conversation history and rebuild the fixed system prompt
    - `/exit` or `/quit` — Exit the CLI
+
+## Using with T3 Code (Local ACP)
+
+ZeroHermes can be attached directly as a **Local ACP** provider in [T3 Code](https://t3.chat) (or any ACP v1 compatible client such as Zed):
+
+1. **Build the release binary** and place `zerohermes.toml` in `~/.config/zerohermes/zerohermes.toml` (or alongside the binary / in the workspace):
+   ```bash
+   cargo build --release
+   mkdir -p ~/.config/zerohermes
+   cp zerohermes.toml.example ~/.config/zerohermes/zerohermes.toml
+   ```
+   ZeroHermes resolves `zerohermes.toml` automatically in order: `ZEROHERMES_CONFIG` → `./zerohermes.toml` → `<binary-dir>/zerohermes.toml` → `~/.config/zerohermes/zerohermes.toml`.
+
+2. **Add a Local ACP provider in T3 Code:**
+   - **Binary Path:** `/path/to/zerohermes/target/release/zerohermes` (e.g. `/home/yalin/repos/zerohermes/target/release/zerohermes`)
+   - **Arguments:** `--acp`
+   - **Environment Variables:**
+     - `OPENROUTER_API_KEY=<your_api_key>` *(or whichever variable `api_key_env` references in `zerohermes.toml`)*
+     - Optional overrides: `ZEROHERMES_CONFIG`, `ZEROHERMES_API_URL`, `ZEROHERMES_MODEL`, `ZEROHERMES_API_KEY_ENV`, `ZEROHERMES_API_KEY`
+
+3. **In-session slash commands** advertised automatically via `available_commands_update`: `/stats`, `/skills`, `/checkpoints`, `/resume`, `/reset`.

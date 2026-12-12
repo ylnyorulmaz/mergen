@@ -1,3 +1,4 @@
+mod acp;
 mod memory;
 mod skills;
 mod tools;
@@ -5,38 +6,51 @@ mod tools;
 use memory::{Checkpoint, MemoryStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
 use tools::ToolContext;
 
-const DEFAULT_CONFIG_PATH: &str = "zerohermes.toml";
+const DEFAULT_CONFIG_FILE: &str = "zerohermes.toml";
 const DEFAULT_MAX_OUTPUT_LINES: usize = 40;
 const DEFAULT_MAX_OUTPUT_CHARS: usize = 4000;
 const DEFAULT_MAX_TOOL_ITERATIONS: usize = 20;
-const DEFAULT_PLANNING_DIR: &str = ".planning";
+pub(crate) const DEFAULT_PLANNING_DIR: &str = ".planning";
 const RESUME_PROGRESS_TAIL_LINES: usize = 20;
 
-#[derive(Debug, Deserialize)]
-struct Config {
-    api_url: String,
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Config {
+    pub(crate) api_url: String,
     #[serde(default)]
-    api_key_env: String,
-    model: String,
+    pub(crate) api_key_env: String,
+    pub(crate) model: String,
     #[serde(default = "default_max_output_lines")]
-    max_output_lines: usize,
+    pub(crate) max_output_lines: usize,
     #[serde(default = "default_max_output_chars")]
-    max_output_chars: usize,
+    pub(crate) max_output_chars: usize,
     #[serde(default = "default_max_tool_iterations")]
-    max_tool_iterations: usize,
+    pub(crate) max_tool_iterations: usize,
     #[serde(default = "default_db_path")]
-    db_path: String,
+    pub(crate) db_path: String,
     #[serde(default = "default_skills_dir")]
-    skills_dir: String,
+    pub(crate) skills_dir: String,
     #[serde(default = "default_soul_path")]
-    soul_path: String,
+    pub(crate) soul_path: String,
     #[serde(default = "default_memory_path")]
-    memory_path: String,
+    pub(crate) memory_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedConfig {
+    pub(crate) cfg: Config,
+    pub(crate) db_path: PathBuf,
+    pub(crate) skills_dir: PathBuf,
+    pub(crate) soul_path: PathBuf,
+    pub(crate) memory_path: PathBuf,
 }
 
 fn default_max_output_lines() -> usize {
@@ -68,30 +82,40 @@ fn default_memory_path() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ChatMessage {
-    role: String,
+pub(crate) struct ChatMessage {
+    pub(crate) role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    pub(crate) content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<ToolCall>>,
+    pub(crate) tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool_call_id: Option<String>,
+    pub(crate) tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
+}
+
+pub(crate) fn system_chat_message(content: String) -> ChatMessage {
+    ChatMessage {
+        role: "system".to_string(),
+        content: Some(content),
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ToolCall {
-    id: String,
+pub(crate) struct ToolCall {
+    pub(crate) id: String,
     #[serde(rename = "type")]
-    call_type: String,
-    function: FunctionCall,
+    pub(crate) call_type: String,
+    pub(crate) function: FunctionCall,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct FunctionCall {
-    name: String,
-    arguments: String,
+pub(crate) struct FunctionCall {
+    pub(crate) name: String,
+    pub(crate) arguments: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -115,27 +139,27 @@ struct Choice {
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
-struct PromptTokensDetails {
+pub(crate) struct PromptTokensDetails {
     #[serde(default)]
-    cached_tokens: u64,
+    pub(crate) cached_tokens: u64,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
-struct Usage {
+pub(crate) struct Usage {
     #[serde(default)]
-    prompt_tokens: u64,
+    pub(crate) prompt_tokens: u64,
     #[serde(default)]
-    completion_tokens: u64,
+    pub(crate) completion_tokens: u64,
     #[serde(default)]
-    prompt_tokens_details: Option<PromptTokensDetails>,
+    pub(crate) prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default)]
-    cached_tokens: Option<u64>,
+    pub(crate) cached_tokens: Option<u64>,
     #[serde(default)]
-    cache_read_input_tokens: Option<u64>,
+    pub(crate) cache_read_input_tokens: Option<u64>,
 }
 
 impl Usage {
-    fn cached_input_tokens(&self) -> u64 {
+    pub(crate) fn cached_input_tokens(&self) -> u64 {
         if let Some(details) = &self.prompt_tokens_details {
             if details.cached_tokens > 0 {
                 return details.cached_tokens;
@@ -156,15 +180,15 @@ impl Usage {
 }
 
 #[derive(Debug, Default, Clone)]
-struct TurnTelemetry {
-    prompt_tokens: u64,
-    cached_tokens: u64,
-    completion_tokens: u64,
-    llm_turns: u64,
+pub(crate) struct TurnTelemetry {
+    pub(crate) prompt_tokens: u64,
+    pub(crate) cached_tokens: u64,
+    pub(crate) completion_tokens: u64,
+    pub(crate) llm_turns: u64,
 }
 
 impl TurnTelemetry {
-    fn record(&mut self, usage: Option<&Usage>) {
+    pub(crate) fn record(&mut self, usage: Option<&Usage>) {
         self.llm_turns += 1;
         if let Some(u) = usage {
             self.prompt_tokens += u.prompt_tokens;
@@ -173,7 +197,7 @@ impl TurnTelemetry {
         }
     }
 
-    fn format_summary(&self) -> String {
+    pub(crate) fn format_summary(&self) -> String {
         format!(
             "[telemetry] in: {} (cached: {}) | out: {} | turns: {}",
             self.prompt_tokens, self.cached_tokens, self.completion_tokens, self.llm_turns
@@ -182,16 +206,16 @@ impl TurnTelemetry {
 }
 
 #[derive(Debug, Default, Clone)]
-struct SessionTelemetry {
-    prompt_tokens: u64,
-    cached_tokens: u64,
-    completion_tokens: u64,
-    llm_turns: u64,
-    user_turns: u64,
+pub(crate) struct SessionTelemetry {
+    pub(crate) prompt_tokens: u64,
+    pub(crate) cached_tokens: u64,
+    pub(crate) completion_tokens: u64,
+    pub(crate) llm_turns: u64,
+    pub(crate) user_turns: u64,
 }
 
 impl SessionTelemetry {
-    fn add_turn(&mut self, turn: &TurnTelemetry) {
+    pub(crate) fn add_turn(&mut self, turn: &TurnTelemetry) {
         self.prompt_tokens += turn.prompt_tokens;
         self.cached_tokens += turn.cached_tokens;
         self.completion_tokens += turn.completion_tokens;
@@ -199,7 +223,7 @@ impl SessionTelemetry {
         self.user_turns += 1;
     }
 
-    fn cache_hit_ratio_pct(&self) -> f64 {
+    pub(crate) fn cache_hit_ratio_pct(&self) -> f64 {
         if self.prompt_tokens == 0 {
             0.0
         } else {
@@ -207,7 +231,7 @@ impl SessionTelemetry {
         }
     }
 
-    fn format_stats(&self) -> String {
+    pub(crate) fn format_stats(&self) -> String {
         format!(
             "Session Telemetry:\n\
              - User turns:        {}\n\
@@ -322,7 +346,7 @@ fn normalize_tool_args(arguments: &str) -> String {
     }
 }
 
-fn first_line_preview(text: &str, max_chars: usize) -> String {
+pub(crate) fn first_line_preview(text: &str, max_chars: usize) -> String {
     let first = text
         .lines()
         .find(|line| !line.trim().is_empty())
@@ -336,29 +360,29 @@ fn first_line_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
-struct LlmClient {
+pub(crate) type ChatFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(ChatMessage, Option<Usage>), String>> + Send + 'a>>;
+
+pub(crate) trait ChatBackend: Send + Sync {
+    fn chat<'a>(&'a self, messages: &'a [ChatMessage], tools_schema: &'a Value) -> ChatFuture<'a>;
+}
+
+pub(crate) struct LlmClient {
     http: reqwest::Client,
     endpoint: String,
     api_key: Option<String>,
+    api_key_error: Option<String>,
     model: String,
 }
 
 impl LlmClient {
-    fn from_config(cfg: &Config) -> Result<Self, String> {
-        let api_key = if cfg.api_key_env.trim().is_empty() {
-            None
-        } else {
-            let env_name = cfg.api_key_env.trim();
-            let val = std::env::var(env_name).map_err(|_| {
-                format!(
-                    "environment variable `{env_name}` (configured in `api_key_env`) is not set"
-                )
-            })?;
-            if val.trim().is_empty() {
-                return Err(format!("environment variable `{env_name}` is empty"));
+    pub(crate) fn from_config(cfg: &Config, require_api_key_now: bool) -> Result<Self, String> {
+        let (api_key, api_key_error) = resolve_api_key(cfg);
+        if require_api_key_now {
+            if let Some(err) = api_key_error {
+                return Err(err);
             }
-            Some(val)
-        };
+        }
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
@@ -369,15 +393,20 @@ impl LlmClient {
             http,
             endpoint: chat_completions_url(&cfg.api_url),
             api_key,
+            api_key_error,
             model: cfg.model.clone(),
         })
     }
 
-    async fn chat(
+    async fn chat_impl(
         &self,
         messages: &[ChatMessage],
         tools_schema: &Value,
     ) -> Result<(ChatMessage, Option<Usage>), String> {
+        if let Some(err) = &self.api_key_error {
+            return Err(err.clone());
+        }
+
         let body = ChatCompletionRequest {
             model: &self.model,
             messages,
@@ -420,6 +449,41 @@ impl LlmClient {
     }
 }
 
+impl ChatBackend for LlmClient {
+    fn chat<'a>(&'a self, messages: &'a [ChatMessage], tools_schema: &'a Value) -> ChatFuture<'a> {
+        Box::pin(self.chat_impl(messages, tools_schema))
+    }
+}
+
+fn resolve_api_key(cfg: &Config) -> (Option<String>, Option<String>) {
+    let env_name = cfg.api_key_env.trim();
+    if !env_name.is_empty() {
+        if let Ok(val) = std::env::var(env_name) {
+            if !val.trim().is_empty() {
+                return (Some(val), None);
+            }
+        }
+        if let Ok(fallback) = std::env::var("ZEROHERMES_API_KEY") {
+            if !fallback.trim().is_empty() {
+                return (Some(fallback), None);
+            }
+        }
+        return (
+            None,
+            Some(format!(
+                "environment variable `{env_name}` (configured in `api_key_env`) is not set or empty"
+            )),
+        );
+    }
+
+    if let Ok(fallback) = std::env::var("ZEROHERMES_API_KEY") {
+        if !fallback.trim().is_empty() {
+            return (Some(fallback), None);
+        }
+    }
+    (None, None)
+}
+
 fn chat_completions_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.ends_with("/chat/completions") {
@@ -429,14 +493,167 @@ fn chat_completions_url(base_url: &str) -> String {
     }
 }
 
-fn load_config(path: &Path) -> Result<Config, String> {
+fn resolve_path_relative_to(base_dir: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+fn config_search_candidates(
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = cwd {
+        candidates.push(dir.join(DEFAULT_CONFIG_FILE));
+    }
+    if let Some(dir) = exe_dir {
+        let p = dir.join(DEFAULT_CONFIG_FILE);
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    if let Some(xdg) = xdg_config_home {
+        let p = xdg.join("zerohermes").join(DEFAULT_CONFIG_FILE);
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    if let Some(home) = home_dir {
+        let p = home
+            .join(".config")
+            .join("zerohermes")
+            .join(DEFAULT_CONFIG_FILE);
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    candidates
+}
+
+fn find_config_path_in(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+fn apply_env_overrides(cfg: &mut Config) {
+    if let Ok(url) = std::env::var("ZEROHERMES_API_URL") {
+        if !url.trim().is_empty() {
+            cfg.api_url = url.trim().to_string();
+        }
+    }
+    if let Ok(model) = std::env::var("ZEROHERMES_MODEL") {
+        if !model.trim().is_empty() {
+            cfg.model = model.trim().to_string();
+        }
+    }
+    if let Ok(key_env) = std::env::var("ZEROHERMES_API_KEY_ENV") {
+        if !key_env.trim().is_empty() {
+            cfg.api_key_env = key_env.trim().to_string();
+        }
+    }
+}
+
+fn load_config_from_file(path: &Path) -> Result<ResolvedConfig, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| {
         format!(
             "failed to read config `{}`: {e}\nHint: copy `zerohermes.toml.example` to `zerohermes.toml`.",
             path.display()
         )
     })?;
-    toml::from_str(&raw).map_err(|e| format!("failed to parse `{}`: {e}", path.display()))
+    let mut cfg: Config = toml::from_str(&raw)
+        .map_err(|e| format!("failed to parse `{}`: {e}", path.display()))?;
+    apply_env_overrides(&mut cfg);
+
+    let base_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    Ok(ResolvedConfig {
+        db_path: resolve_path_relative_to(&base_dir, &cfg.db_path),
+        skills_dir: resolve_path_relative_to(&base_dir, &cfg.skills_dir),
+        soul_path: resolve_path_relative_to(&base_dir, &cfg.soul_path),
+        memory_path: resolve_path_relative_to(&base_dir, &cfg.memory_path),
+        cfg,
+    })
+}
+
+fn discover_and_load_config() -> Result<ResolvedConfig, String> {
+    if let Ok(explicit) = std::env::var("ZEROHERMES_CONFIG") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return load_config_from_file(Path::new(trimmed));
+        }
+    }
+
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let candidates = config_search_candidates(
+        cwd.as_deref(),
+        exe_dir.as_deref(),
+        home_dir.as_deref(),
+        xdg_config_home.as_deref(),
+    );
+
+    if let Some(found) = find_config_path_in(&candidates) {
+        return load_config_from_file(&found);
+    }
+
+    // Optional pure-env fallback when launched from a client like T3 Code with provider env vars only.
+    if let (Ok(api_url), Ok(model)) = (
+        std::env::var("ZEROHERMES_API_URL"),
+        std::env::var("ZEROHERMES_MODEL"),
+    ) {
+        if !api_url.trim().is_empty() && !model.trim().is_empty() {
+            let api_key_env = std::env::var("ZEROHERMES_API_KEY_ENV").unwrap_or_default();
+            let base_dir = home_dir
+                .as_deref()
+                .map(|h| h.join(".config").join("zerohermes"))
+                .or(cwd)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let cfg = Config {
+                api_url: api_url.trim().to_string(),
+                api_key_env: api_key_env.trim().to_string(),
+                model: model.trim().to_string(),
+                max_output_lines: default_max_output_lines(),
+                max_output_chars: default_max_output_chars(),
+                max_tool_iterations: default_max_tool_iterations(),
+                db_path: default_db_path(),
+                skills_dir: default_skills_dir(),
+                soul_path: default_soul_path(),
+                memory_path: default_memory_path(),
+            };
+            return Ok(ResolvedConfig {
+                db_path: resolve_path_relative_to(&base_dir, &cfg.db_path),
+                skills_dir: resolve_path_relative_to(&base_dir, &cfg.skills_dir),
+                soul_path: resolve_path_relative_to(&base_dir, &cfg.soul_path),
+                memory_path: resolve_path_relative_to(&base_dir, &cfg.memory_path),
+                cfg,
+            });
+        }
+    }
+
+    let searched = candidates
+        .iter()
+        .map(|p| format!("  - {}", p.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(format!(
+        "could not locate `zerohermes.toml`. Searched:\n{searched}\nHint: copy `zerohermes.toml.example` to one of these paths or set `ZEROHERMES_CONFIG`."
+    ))
 }
 
 /// Assembles the immutable, cache-friendly system prompt prefix:
@@ -444,7 +661,11 @@ fn load_config(path: &Path) -> Result<Config, String> {
 /// 2. `MEMORY.md` (hot memory, capped at ~60 lines)
 /// 3. Deterministic 1-line-per-skill `skills/` index
 /// No timestamps or dynamic counters are included so LLM prefix prompt caching stays intact.
-fn build_fixed_system_prompt(soul_path: &Path, memory_path: &Path, skills_dir: &Path) -> String {
+pub(crate) fn build_fixed_system_prompt(
+    soul_path: &Path,
+    memory_path: &Path,
+    skills_dir: &Path,
+) -> String {
     let soul = std::fs::read_to_string(soul_path)
         .unwrap_or_else(|_| "You are ZeroHermes, a concise terminal AI agent.".to_string());
     let hot_memory = memory::read_hot_memory(memory_path);
@@ -459,7 +680,7 @@ fn build_fixed_system_prompt(soul_path: &Path, memory_path: &Path, skills_dir: &
     )
 }
 
-fn build_resume_prompt(cp: &Checkpoint, planning_dir: &Path) -> String {
+pub(crate) fn build_resume_prompt(cp: &Checkpoint, planning_dir: &Path) -> String {
     let plan_path = planning_dir.join("task_plan.md");
     let progress_path = planning_dir.join("progress.md");
 
@@ -502,15 +723,101 @@ fn build_resume_prompt(cp: &Checkpoint, planning_dir: &Path) -> String {
     )
 }
 
-async fn run_agent_turn(
-    client: &LlmClient,
+pub(crate) fn format_checkpoints_list(memory_store: &MemoryStore) -> Result<String, String> {
+    let list = memory_store.recent_checkpoints(10)?;
+    if list.is_empty() {
+        return Ok("(no checkpoints recorded yet)".to_string());
+    }
+    let lines = list
+        .into_iter()
+        .map(|cp| {
+            format!(
+                "#{} [{}] {} | step={} | task={}",
+                cp.id, cp.status, cp.updated_at, cp.step, cp.task
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(lines)
+}
+
+/// Lightweight observer interface shared by both interactive/one-shot CLI mode and ACP v1 stdio mode.
+pub(crate) trait TurnObserver: Send {
+    fn on_tool_start(&mut self, call_id: &str, tool_name: &str, arguments: &str);
+    fn on_tool_finish(&mut self, call_id: &str, tool_name: &str, output: &str, is_error: bool);
+    fn on_assistant_message(&mut self, content: &str);
+    fn on_loop_breaker(&mut self, diagnostic: &str);
+    fn on_telemetry(&mut self, summary: &str);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnOutcome {
+    Completed,
+    LoopBreakerAborted,
+    Cancelled,
+}
+
+struct CliTurnObserver;
+
+impl TurnObserver for CliTurnObserver {
+    fn on_tool_start(&mut self, _call_id: &str, tool_name: &str, _arguments: &str) {
+        eprintln!("[tool] {tool_name} ...");
+    }
+
+    fn on_tool_finish(&mut self, _call_id: &str, _tool_name: &str, _output: &str, _is_error: bool) {}
+
+    fn on_assistant_message(&mut self, content: &str) {
+        println!("\n{content}");
+    }
+
+    fn on_loop_breaker(&mut self, diagnostic: &str) {
+        eprintln!("{diagnostic}");
+    }
+
+    fn on_telemetry(&mut self, summary: &str) {
+        eprintln!("{summary}");
+    }
+}
+
+fn is_cancelled(cancel_rx: &Option<&mut watch::Receiver<bool>>) -> bool {
+    cancel_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false)
+}
+
+async fn wait_for_cancel(cancel_rx: &mut Option<&mut watch::Receiver<bool>>) {
+    match cancel_rx {
+        Some(rx) => loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        },
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Shared Reason -> Act -> Observe turn runner used by both CLI mode and ACP v1 mode.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_agent_turn<B, O>(
+    client: &B,
     messages: &mut Vec<ChatMessage>,
     tools_schema: &Value,
     tool_ctx: &ToolContext<'_>,
     user_input: &str,
     max_iterations: usize,
     session_telemetry: &mut SessionTelemetry,
-) -> Result<(), String> {
+    observer: &mut O,
+    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+) -> Result<TurnOutcome, String>
+where
+    B: ChatBackend + ?Sized,
+    O: TurnObserver + ?Sized,
+{
+    if is_cancelled(&cancel_rx) {
+        return Ok(TurnOutcome::Cancelled);
+    }
+
     messages.push(ChatMessage {
         role: "user".to_string(),
         content: Some(user_input.to_string()),
@@ -523,7 +830,27 @@ async fn run_agent_turn(
     let mut loop_breaker = LoopBreaker::default();
 
     for _iter in 1..=max_iterations {
-        let (assistant_msg, usage) = client.chat(messages, tools_schema).await?;
+        if is_cancelled(&cancel_rx) {
+            if turn_telemetry.llm_turns > 0 {
+                session_telemetry.add_turn(&turn_telemetry);
+                observer.on_telemetry(&turn_telemetry.format_summary());
+            }
+            return Ok(TurnOutcome::Cancelled);
+        }
+
+        let chat_result = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                if turn_telemetry.llm_turns > 0 {
+                    session_telemetry.add_turn(&turn_telemetry);
+                    observer.on_telemetry(&turn_telemetry.format_summary());
+                }
+                return Ok(TurnOutcome::Cancelled);
+            }
+            res = client.chat(messages, tools_schema) => res,
+        };
+
+        let (assistant_msg, usage) = chat_result?;
         turn_telemetry.record(usage.as_ref());
 
         let pending_calls = assistant_msg.tool_calls.clone().unwrap_or_default();
@@ -531,18 +858,18 @@ async fn run_agent_turn(
 
         if pending_calls.is_empty() {
             let reply = assistant_msg.content.unwrap_or_default();
-            println!("\n{reply}");
+            observer.on_assistant_message(&reply);
             session_telemetry.add_turn(&turn_telemetry);
-            eprintln!("{}", turn_telemetry.format_summary());
-            return Ok(());
+            observer.on_telemetry(&turn_telemetry.format_summary());
+            return Ok(TurnOutcome::Completed);
         }
 
         let mut tripped: Option<LoopBreakerTripped> = None;
-        let total_calls = pending_calls.len();
+        let mut cancelled = false;
 
-        for (idx, call) in pending_calls.into_iter().enumerate() {
+        for call in pending_calls {
             if tripped.is_some() {
-                // Keep OpenAI tool_call_id history balanced if an earlier call in this batch tripped the breaker.
+                // Keep OpenAI tool_call_id history balanced if an earlier call tripped the breaker.
                 messages.push(ChatMessage {
                     role: "tool".to_string(),
                     content: Some("SKIPPED: aborted by loop breaker".to_string()),
@@ -553,9 +880,50 @@ async fn run_agent_turn(
                 continue;
             }
 
-            eprintln!("[tool] {} ...", call.function.name);
-            let exec =
-                tools::execute_tool(&call.function.name, &call.function.arguments, tool_ctx).await;
+            if cancelled || is_cancelled(&cancel_rx) {
+                cancelled = true;
+                messages.push(ChatMessage {
+                    role: "tool".to_string(),
+                    content: Some("CANCELLED: turn cancelled by client".to_string()),
+                    tool_calls: None,
+                    tool_call_id: Some(call.id),
+                    name: Some(call.function.name),
+                });
+                continue;
+            }
+
+            observer.on_tool_start(&call.id, &call.function.name, &call.function.arguments);
+
+            let exec_opt = tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => None,
+                exec = tools::execute_tool(&call.function.name, &call.function.arguments, tool_ctx) => Some(exec),
+            };
+
+            let Some(exec) = exec_opt else {
+                cancelled = true;
+                observer.on_tool_finish(
+                    &call.id,
+                    &call.function.name,
+                    "Cancelled by client",
+                    true,
+                );
+                messages.push(ChatMessage {
+                    role: "tool".to_string(),
+                    content: Some("CANCELLED: turn cancelled by client".to_string()),
+                    tool_calls: None,
+                    tool_call_id: Some(call.id),
+                    name: Some(call.function.name),
+                });
+                continue;
+            };
+
+            observer.on_tool_finish(
+                &call.id,
+                &call.function.name,
+                &exec.output,
+                exec.is_error,
+            );
 
             if exec.is_error {
                 tripped = loop_breaker.record_error(
@@ -574,25 +942,47 @@ async fn run_agent_turn(
                 tool_call_id: Some(call.id),
                 name: Some(call.function.name),
             });
+        }
 
-            if tripped.is_some() && idx + 1 == total_calls {
-                break;
-            }
+        if cancelled {
+            session_telemetry.add_turn(&turn_telemetry);
+            observer.on_telemetry(&turn_telemetry.format_summary());
+            return Ok(TurnOutcome::Cancelled);
         }
 
         if let Some(reason) = tripped {
-            eprintln!("{}", reason.diagnostic_message());
+            let diagnostic = reason.diagnostic_message();
+            observer.on_loop_breaker(&diagnostic);
             session_telemetry.add_turn(&turn_telemetry);
-            eprintln!("{}", turn_telemetry.format_summary());
-            return Ok(());
+            observer.on_telemetry(&turn_telemetry.format_summary());
+            return Ok(TurnOutcome::LoopBreakerAborted);
         }
     }
 
     session_telemetry.add_turn(&turn_telemetry);
-    eprintln!("{}", turn_telemetry.format_summary());
+    observer.on_telemetry(&turn_telemetry.format_summary());
     Err(format!(
         "reached max tool iterations ({max_iterations}) without final response"
     ))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliMode {
+    Interactive,
+    OneShot(String),
+    Acp,
+    Help,
+    Version,
+}
+
+fn parse_cli_args(args: &[String]) -> CliMode {
+    match args {
+        [] => CliMode::Interactive,
+        [flag] if flag == "--acp" => CliMode::Acp,
+        [flag] if flag == "--help" || flag == "-h" => CliMode::Help,
+        [flag] if flag == "--version" || flag == "-V" => CliMode::Version,
+        _ => CliMode::OneShot(args.join(" ")),
+    }
 }
 
 #[tokio::main]
@@ -604,57 +994,85 @@ async fn main() {
 }
 
 async fn run() -> Result<(), String> {
-    let config_path = std::env::var("ZEROHERMES_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(DEFAULT_CONFIG_PATH));
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = parse_cli_args(&cli_args);
 
-    let cfg = load_config(&config_path)?;
-    let client = LlmClient::from_config(&cfg)?;
-    let memory_store = MemoryStore::open(Path::new(&cfg.db_path))?;
+    match mode {
+        CliMode::Version => {
+            println!("zerohermes {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        CliMode::Help => {
+            println!(
+                "ZeroHermes v{}\n\n\
+                 Usage:\n\
+                   zerohermes               Start interactive CLI mode\n\
+                   zerohermes \"<prompt>\"    Run a single one-shot prompt\n\
+                   zerohermes --acp         Run Agent Client Protocol (ACP v1) server over stdio\n\
+                   zerohermes --version     Print version\n\
+                   zerohermes --help        Show this help",
+                env!("CARGO_PKG_VERSION")
+            );
+            return Ok(());
+        }
+        CliMode::Acp => {
+            let resolved = discover_and_load_config()?;
+            let client: Arc<dyn ChatBackend> =
+                Arc::new(LlmClient::from_config(&resolved.cfg, false)?);
+            let memory_store = Arc::new(MemoryStore::open(&resolved.db_path)?);
+            let runtime = Arc::new(acp::AcpRuntime::new(resolved, client, memory_store));
+            return acp::run_acp_stdio(runtime).await;
+        }
+        CliMode::OneShot(_) | CliMode::Interactive => {}
+    }
 
-    let soul_path = PathBuf::from(&cfg.soul_path);
-    let memory_path = PathBuf::from(&cfg.memory_path);
-    let skills_dir = PathBuf::from(&cfg.skills_dir);
-    let planning_dir = PathBuf::from(DEFAULT_PLANNING_DIR);
+    let resolved = discover_and_load_config()?;
+    let client = LlmClient::from_config(&resolved.cfg, true)?;
+    let memory_store = MemoryStore::open(&resolved.db_path)?;
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let planning_dir = cwd.join(DEFAULT_PLANNING_DIR);
 
     let tools_schema = tools::tool_definitions();
     let tool_ctx = ToolContext {
         memory: &memory_store,
-        skills_dir: &skills_dir,
+        skills_dir: &resolved.skills_dir,
         planning_dir: &planning_dir,
-        max_output_lines: cfg.max_output_lines.max(1),
-        max_output_chars: cfg.max_output_chars.max(256),
+        cwd: &cwd,
+        max_output_lines: resolved.cfg.max_output_lines.max(1),
+        max_output_chars: resolved.cfg.max_output_chars.max(256),
     };
 
-    let system_prompt = build_fixed_system_prompt(&soul_path, &memory_path, &skills_dir);
-    let mut messages = vec![ChatMessage {
-        role: "system".to_string(),
-        content: Some(system_prompt),
-        tool_calls: None,
-        tool_call_id: None,
-        name: None,
-    }];
+    let system_prompt = build_fixed_system_prompt(
+        &resolved.soul_path,
+        &resolved.memory_path,
+        &resolved.skills_dir,
+    );
+    let mut messages = vec![system_chat_message(system_prompt)];
     let mut session_telemetry = SessionTelemetry::default();
+    let mut observer = CliTurnObserver;
 
-    // Optional one-shot CLI mode: `zerohermes "your prompt here"`
-    let cli_args: Vec<String> = std::env::args().skip(1).collect();
-    if !cli_args.is_empty() {
-        let prompt = cli_args.join(" ");
-        return run_agent_turn(
+    if let CliMode::OneShot(prompt) = mode {
+        run_agent_turn(
             &client,
             &mut messages,
             &tools_schema,
             &tool_ctx,
             &prompt,
-            cfg.max_tool_iterations,
+            resolved.cfg.max_tool_iterations,
             &mut session_telemetry,
+            &mut observer,
+            None,
         )
-        .await;
+        .await?;
+        return Ok(());
     }
 
     eprintln!(
-        "ZeroHermes v0.2 | model={} | max_output_lines={} | commands: /stats /resume /skills /checkpoints /reset /exit",
-        cfg.model, cfg.max_output_lines
+        "ZeroHermes v{} | model={} | max_output_lines={} | commands: /stats /resume /skills /checkpoints /reset /exit",
+        env!("CARGO_PKG_VERSION"),
+        resolved.cfg.model,
+        resolved.cfg.max_output_lines
     );
 
     if let Ok(active_checkpoints) = memory_store.in_progress_checkpoints() {
@@ -722,8 +1140,10 @@ async fn run() -> Result<(), String> {
                         &tools_schema,
                         &tool_ctx,
                         &resume_prompt,
-                        cfg.max_tool_iterations,
+                        resolved.cfg.max_tool_iterations,
                         &mut session_telemetry,
+                        &mut observer,
+                        None,
                     )
                     .await
                     {
@@ -734,35 +1154,24 @@ async fn run() -> Result<(), String> {
                 Err(e) => eprintln!("[resume error] {e}"),
             },
             "/reset" => {
-                let fresh_prefix =
-                    build_fixed_system_prompt(&soul_path, &memory_path, &skills_dir);
+                let fresh_prefix = build_fixed_system_prompt(
+                    &resolved.soul_path,
+                    &resolved.memory_path,
+                    &resolved.skills_dir,
+                );
                 messages.clear();
-                messages.push(ChatMessage {
-                    role: "system".to_string(),
-                    content: Some(fresh_prefix),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    name: None,
-                });
+                messages.push(system_chat_message(fresh_prefix));
                 eprintln!("[reset] conversation cleared and fixed system prompt rebuilt.");
             }
             "/skills" => {
                 let counts = memory_store.get_skill_usage_counts().unwrap_or_default();
-                match skills::format_skills_with_usage(&skills_dir, &counts) {
+                match skills::format_skills_with_usage(&resolved.skills_dir, &counts) {
                     Ok(idx) => println!("{idx}"),
                     Err(e) => eprintln!("[skills error] {e}"),
                 }
             }
-            "/checkpoints" => match memory_store.recent_checkpoints(10) {
-                Ok(list) if list.is_empty() => println!("(no checkpoints recorded yet)"),
-                Ok(list) => {
-                    for cp in list {
-                        println!(
-                            "#{} [{}] {} | step={} | task={}",
-                            cp.id, cp.status, cp.updated_at, cp.step, cp.task
-                        );
-                    }
-                }
+            "/checkpoints" => match format_checkpoints_list(&memory_store) {
+                Ok(rendered) => println!("{rendered}"),
                 Err(e) => eprintln!("[checkpoints error] {e}"),
             },
             _ => {
@@ -772,8 +1181,10 @@ async fn run() -> Result<(), String> {
                     &tools_schema,
                     &tool_ctx,
                     input,
-                    cfg.max_tool_iterations,
+                    resolved.cfg.max_tool_iterations,
                     &mut session_telemetry,
+                    &mut observer,
+                    None,
                 )
                 .await
                 {
@@ -807,6 +1218,54 @@ mod tests {
     }
 
     #[test]
+    fn cli_arg_parsing_handles_acp_interactive_and_one_shot() {
+        assert_eq!(parse_cli_args(&[]), CliMode::Interactive);
+        assert_eq!(parse_cli_args(&["--acp".to_string()]), CliMode::Acp);
+        assert_eq!(parse_cli_args(&["--version".to_string()]), CliMode::Version);
+        assert_eq!(parse_cli_args(&["--help".to_string()]), CliMode::Help);
+        assert_eq!(
+            parse_cli_args(&["hello".to_string(), "world".to_string()]),
+            CliMode::OneShot("hello world".to_string())
+        );
+    }
+
+    #[test]
+    fn config_discovery_checks_cwd_exe_and_home_config_in_order() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("zerohermes_cfg_discover_{nanos}"));
+        let cwd = root.join("cwd");
+        let exe = root.join("bin");
+        let home = root.join("home");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&exe).unwrap();
+        std::fs::create_dir_all(home.join(".config/zerohermes")).unwrap();
+
+        let candidates = config_search_candidates(Some(&cwd), Some(&exe), Some(&home), None);
+        assert_eq!(candidates.len(), 3);
+        assert!(find_config_path_in(&candidates).is_none());
+
+        // Fallback to ~/.config/zerohermes/zerohermes.toml
+        let home_cfg = home.join(".config/zerohermes/zerohermes.toml");
+        std::fs::write(&home_cfg, "api_url = \"http://localhost\"\nmodel = \"m\"\n").unwrap();
+        assert_eq!(find_config_path_in(&candidates), Some(home_cfg));
+
+        // Executable dir takes precedence over home config
+        let exe_cfg = exe.join("zerohermes.toml");
+        std::fs::write(&exe_cfg, "api_url = \"http://localhost\"\nmodel = \"m\"\n").unwrap();
+        assert_eq!(find_config_path_in(&candidates), Some(exe_cfg));
+
+        // CWD takes highest precedence
+        let cwd_cfg = cwd.join("zerohermes.toml");
+        std::fs::write(&cwd_cfg, "api_url = \"http://localhost\"\nmodel = \"m\"\n").unwrap();
+        assert_eq!(find_config_path_in(&candidates), Some(cwd_cfg));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn fixed_system_prompt_keeps_order_soul_memory_skills() {
         let prompt = build_fixed_system_prompt(
             Path::new("SOUL.md"),
@@ -821,7 +1280,6 @@ mod tests {
 
     #[test]
     fn telemetry_parses_nested_and_top_level_and_missing_cache_fields() {
-        // Nested prompt_tokens_details.cached_tokens (OpenAI / OpenRouter style)
         let nested_json = r#"{
             "choices": [{"message": {"role": "assistant", "content": "ok"}}],
             "usage": {
@@ -837,21 +1295,18 @@ mod tests {
         assert_eq!(u.completion_tokens, 150);
         assert_eq!(u.cached_input_tokens(), 900);
 
-        // Top-level cached_tokens
         let top_cached: Usage = serde_json::from_str(
             r#"{"prompt_tokens": 500, "completion_tokens": 50, "cached_tokens": 300}"#,
         )
         .expect("parse top-level cached_tokens");
         assert_eq!(top_cached.cached_input_tokens(), 300);
 
-        // Top-level cache_read_input_tokens (Anthropic-style proxy)
         let anthropic_cached: Usage = serde_json::from_str(
             r#"{"prompt_tokens": 800, "completion_tokens": 80, "cache_read_input_tokens": 640}"#,
         )
         .expect("parse cache_read_input_tokens");
         assert_eq!(anthropic_cached.cached_input_tokens(), 640);
 
-        // Missing usage / missing cached fields default to 0
         let missing_json = r#"{
             "choices": [{"message": {"role": "assistant", "content": "hi"}}],
             "usage": {"prompt_tokens": 200}
@@ -869,7 +1324,6 @@ mod tests {
             serde_json::from_str(no_usage_json).expect("parse without usage");
         assert!(resp_none.usage.is_none());
 
-        // Turn summary + Session accumulation
         let mut turn = TurnTelemetry::default();
         turn.record(Some(&u));
         turn.record(Some(&u_missing));
@@ -887,7 +1341,6 @@ mod tests {
 
     #[test]
     fn loop_breaker_trips_on_two_identical_or_three_consecutive_errors() {
-        // Case 1: exact same (tool_name, arguments) fails twice in a row -> trips on 2nd
         let mut lb = LoopBreaker::default();
         assert!(lb
             .record_error("read_file", r#"{"path": "missing.txt"}"#, "ERROR: not found")
@@ -901,7 +1354,6 @@ mod tests {
         ));
         assert!(tripped.diagnostic_message().contains("failed 2 times in a row"));
 
-        // Case 2: 3 consecutive errors across distinct tool calls -> trips on 3rd
         let mut lb2 = LoopBreaker::default();
         assert!(lb2
             .record_error("read_file", r#"{"path":"a"}"#, "ERROR: missing a")
@@ -917,7 +1369,6 @@ mod tests {
             LoopBreakerTripped::ConsecutiveErrors { count: 3, ref tool_name, .. } if tool_name == "read_skill"
         ));
 
-        // Case 3: success resets streak
         let mut lb3 = LoopBreaker::default();
         assert!(lb3
             .record_error("read_file", r#"{"path":"a"}"#, "ERROR: missing a")

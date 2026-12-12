@@ -2,7 +2,7 @@ use crate::memory::MemoryStore;
 use crate::skills;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -20,6 +20,7 @@ pub struct ToolContext<'a> {
     pub memory: &'a MemoryStore,
     pub skills_dir: &'a Path,
     pub planning_dir: &'a Path,
+    pub cwd: &'a Path,
     pub max_output_lines: usize,
     pub max_output_chars: usize,
 }
@@ -318,7 +319,7 @@ pub async fn execute_tool(name: &str, args_json: &str, ctx: &ToolContext<'_>) ->
             Err(e) => Err(format!("invalid arguments for read_file: {e}")),
         },
         "write_file" => match serde_json::from_str::<WriteFileArgs>(args_json) {
-            Ok(args) => run_write_file(args).await,
+            Ok(args) => run_write_file(args, ctx).await,
             Err(e) => Err(format!("invalid arguments for write_file: {e}")),
         },
         "remember" => match serde_json::from_str::<RememberArgs>(args_json) {
@@ -504,7 +505,11 @@ async fn run_bash_exec(
         .clamp(1, MAX_BASH_TIMEOUT_SECS);
 
     let mut child = Command::new("bash");
-    child.arg("-c").arg(&args.command).kill_on_drop(true);
+    child
+        .arg("-c")
+        .arg(&args.command)
+        .current_dir(ctx.cwd)
+        .kill_on_drop(true);
 
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.output())
         .await
@@ -626,8 +631,18 @@ fn clip_line(line: &str, max_chars: usize) -> String {
     out
 }
 
+fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
 async fn run_read_file(args: ReadFileArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
-    let content = tokio::fs::read_to_string(&args.path)
+    let resolved = resolve_path(ctx.cwd, &args.path);
+    let content = tokio::fs::read_to_string(&resolved)
         .await
         .map_err(|e| format!("failed to read `{}`: {e}", args.path))?;
 
@@ -662,8 +677,8 @@ async fn run_read_file(args: ReadFileArgs, ctx: &ToolContext<'_>) -> Result<Stri
     }
 }
 
-async fn run_write_file(args: WriteFileArgs) -> Result<String, String> {
-    let path = Path::new(&args.path);
+async fn run_write_file(args: WriteFileArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
+    let path = resolve_path(ctx.cwd, &args.path);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent)
@@ -672,7 +687,7 @@ async fn run_write_file(args: WriteFileArgs) -> Result<String, String> {
         }
     }
 
-    tokio::fs::write(path, &args.content)
+    tokio::fs::write(&path, &args.content)
         .await
         .map_err(|e| format!("failed to write `{}`: {e}", args.path))?;
 
@@ -788,6 +803,9 @@ async fn run_checkpoint_update(
     file.write_all(entry.as_bytes())
         .await
         .map_err(|e| format!("failed to append to `{}`: {e}", progress_path.display()))?;
+    file.flush()
+        .await
+        .map_err(|e| format!("failed to flush `{}`: {e}", progress_path.display()))?;
 
     Ok(format!(
         "Updated checkpoint #{} -> status={status}, step=`{step}`, appended note to {}.",
@@ -878,6 +896,7 @@ mod tests {
             memory: &store,
             skills_dir: &skills_dir,
             planning_dir: &planning_dir,
+            cwd: &tmp_root,
             max_output_lines: 40,
             max_output_chars: 4000,
         };
@@ -930,6 +949,7 @@ mod tests {
             memory: &store,
             skills_dir: &skills_dir,
             planning_dir: &planning_dir,
+            cwd: &tmp_root,
             max_output_lines: 40,
             max_output_chars: 4000,
         };
@@ -950,6 +970,50 @@ mod tests {
 
         let counts = store.get_skill_usage_counts().unwrap();
         assert_eq!(counts.get("check_disk"), Some(&2));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn tools_respect_session_cwd_for_bash_read_and_write() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!("zerohermes_cwd_test_{nanos}"));
+        std::fs::create_dir_all(&tmp_root).expect("create tmp_root");
+        let skills_dir = tmp_root.join("skills");
+        let planning_dir = tmp_root.join(".planning");
+        let store = MemoryStore::open_in_memory().expect("in-memory store");
+        let ctx = ToolContext {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            cwd: &tmp_root,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+        };
+
+        let write_res = execute_tool(
+            "write_file",
+            r#"{"path":"nested/hello.txt","content":"line one\nline two\n"}"#,
+            &ctx,
+        )
+        .await;
+        assert!(!write_res.is_error, "write failed: {}", write_res.output);
+        assert!(tmp_root.join("nested/hello.txt").is_file());
+
+        let read_res = execute_tool("read_file", r#"{"path":"nested/hello.txt"}"#, &ctx).await;
+        assert!(!read_res.is_error, "read failed: {}", read_res.output);
+        assert!(read_res.output.contains("1: line one"));
+        assert!(read_res.output.contains("2: line two"));
+
+        let bash_res = execute_tool("bash_exec", r#"{"command":"pwd"}"#, &ctx).await;
+        assert!(!bash_res.is_error, "bash failed: {}", bash_res.output);
+        let canonical_root = std::fs::canonicalize(&tmp_root).unwrap_or(tmp_root.clone());
+        let reported = std::fs::canonicalize(bash_res.output.trim())
+            .unwrap_or_else(|_| PathBuf::from(bash_res.output.trim()));
+        assert_eq!(reported, canonical_root);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
