@@ -6,18 +6,23 @@ An ultra-lightweight, single-binary Rust AI agent harness designed around strict
 
 Most agent frameworks trade away speed, cost efficiency, and inspectability for heavy runtimes (Python/Node/Docker/vector databases) and bloated system prompts. **ZeroHermes** compiles down to a single stripped Rust binary (~a few MB) backed by plain Markdown files and an embedded SQLite database (`rusqlite` with bundled FTS5):
 
-- **Token Economy:**
-  - **Cache-Friendly Fixed Prefix:** `SOUL.md`, `MEMORY.md`, and a 1-line-per-skill index are assembled once at the top of the system prompt with no volatile timestamps or counters, keeping LLM prompt caching intact across Reason → Act → Observe iterations.
+- **Token Economy & Telemetry (v0.2):**
+  - **Cache-Friendly Fixed Prefix:** `SOUL.md`, `MEMORY.md`, and a deterministic 1-line-per-skill index (with no volatile timestamps or usage counters) are assembled once at the top of the system prompt, keeping LLM prompt caching intact across Reason → Act → Observe iterations.
+  - **Prompt Cache Telemetry:** Parses `prompt_tokens`, `completion_tokens`, and cached input tokens (`prompt_tokens_details.cached_tokens`, `cached_tokens`, or `cache_read_input_tokens`) from OpenAI-compatible responses, prints `[telemetry] in: <prompt> (cached: <cached>) | out: <completion> | turns: <n>` after each turn, and tracks cumulative session stats via `/stats`.
   - **Batch-First Exploration:** Agent identity instructs batching inspection commands to cut round-trips.
   - **Output Clipping & Offloading:** `bash_exec` automatically offloads outputs exceeding `max_output_lines` (default `40`) or `4000` chars to a temp file and returns only the first 15 lines, last 15 lines, and the temp file path.
 - **Transparent Two-Tier Memory:**
   - **Hot Memory (`MEMORY.md`):** Human-editable Markdown capped at ~60 lines, always loaded in the fixed prompt prefix.
   - **Cold Memory (`state.db` FTS5):** Full-text searchable `memories(topic, fact, created_at)` virtual table accessed on demand via `remember` and `recall`.
-- **Progressive-Disclosure Self-Evolving Skills:**
+- **Progressive-Disclosure Self-Evolving Skills & Usage Tracking (v0.2):**
   - Executable bash scripts under `skills/` are indexed by their first `# <description>` comment only. Full script bodies are loaded lazily via `read_skill`.
   - `save_skill` enforces filename sanitization (no path traversal), executable header structure, and `bash -n` syntax validation before accepting a skill.
-- **Crash-Safe Checkpointing:**
-  - Every task lifecycle (`running`, `completed`, `failed`) and tool step is checkpointed in SQLite (`checkpoints` table in `state.db` with WAL mode).
+  - Successful `read_skill` calls increment `skill_usage(name, use_count, last_used_at)` in `state.db`, displayed by `/skills` without mutating the cache-friendly system prompt prefix.
+- **Crash-Safe Multi-Step Planning & Recovery (v0.2):**
+  - Multi-step or long-running tasks use `checkpoint_start(task, plan_markdown)` and `checkpoint_update(id, status, step, note)` to persist `.planning/task_plan.md`, timestamped `.planning/progress.md`, and SQLite `checkpoints` rows (`in_progress | completed | failed`).
+  - On interactive startup, `state.db` is checked for `in_progress` checkpoints and prints a concise recovery notice; `/resume` loads the latest `in_progress` checkpoint + `.planning/task_plan.md` into the user turn without mutating the fixed system prompt prefix.
+- **Loop Breaker / Repeated Error Guard (v0.2):**
+  - Inside the Reason → Act → Observe loop, if the exact same `(tool_name, arguments)` fails 2 times in a row OR any tool returns an error 3 times consecutively, execution aborts immediately with a diagnostic message instead of burning tokens.
 - **Runtime Safety Guard:**
   - Destructive shell commands (e.g., `rm -rf /`, `mkfs`, `dd if=`, block device overwrites, fork bombs) are blocked in Rust before `bash` is ever spawned.
 
@@ -27,14 +32,15 @@ Most agent frameworks trade away speed, cost efficiency, and inspectability for 
 zerohermes/
 ├── Cargo.toml               # Single-binary deps + LTO/strip/opt-level="z" release profile
 ├── zerohermes.toml.example  # Endpoint, API key env var, model, clipping budget
-├── SOUL.md                  # Agent identity & token-economy rules
+├── SOUL.md                  # Agent identity, token-economy, and multi-step checkpoint rules
 ├── MEMORY.md                # Hot memory template (~60 lines cap)
 ├── skills/                  # Self-evolving executable bash skills (indexed by 1-line # comment)
+├── .planning/               # Runtime task_plan.md & progress.md for multi-step tasks (gitignored)
 └── src/
-    ├── main.rs              # Config loader, OpenAI-compatible client, fixed prefix, CLI + tool loop
-    ├── memory.rs            # MEMORY.md reader + SQLite WAL/FTS5 memories & checkpoints store
-    ├── skills.rs            # 1-line skill indexer, sanitized save_skill (bash -n), read_skill
-    └── tools.rs             # Tool schemas & executors + safety guard + output clipping/offloading
+    ├── main.rs              # Config, OpenAI client, telemetry, loop breaker, fixed prefix, CLI + /stats /resume
+    ├── memory.rs            # MEMORY.md reader + SQLite WAL/FTS5 memories, checkpoints & skill_usage store
+    ├── skills.rs            # 1-line skill indexer, usage-annotated /skills formatter, sanitized save_skill (bash -n)
+    └── tools.rs             # Tool schemas & executors (bash/file/memory/skills/checkpoints) + safety guard + clipping
 ```
 
 ## Quickstart
@@ -57,7 +63,9 @@ zerohermes/
    ```
 
 3. **Interactive Commands:**
-   - `/skills` — Print the current 1-line `skills/` index
+   - `/stats` — Display cumulative session token usage, cache hit ratio, and total LLM turns
+   - `/resume` — Load the latest `in_progress` checkpoint + `.planning/task_plan.md` into the user turn (system prompt prefix untouched)
+   - `/skills` — Print the `skills/` index alongside per-skill usage counts (e.g. `check_disk.sh (uses: 3) — ...`)
    - `/checkpoints` — Show recent task checkpoints from `state.db`
    - `/reset` — Clear conversation history and rebuild the fixed system prompt
    - `/exit` or `/quit` — Exit the CLI

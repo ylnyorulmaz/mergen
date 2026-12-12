@@ -1,9 +1,17 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+struct SkillSummary {
+    name: String,
+    file_name: String,
+    description: String,
+}
 
 /// Sanitizes a skill name to prevent path traversal, hidden files, or shell flag injection.
 pub fn sanitize_skill_name(raw: &str) -> Result<String, String> {
@@ -52,16 +60,15 @@ pub fn extract_first_comment(content: &str) -> String {
     "(no description)".to_string()
 }
 
-/// Scans `skills/` in deterministic sorted order and returns a compact 1-line-per-skill index.
-pub fn build_skills_index(skills_dir: &Path) -> Result<String, String> {
+fn list_skills(skills_dir: &Path) -> Result<Vec<SkillSummary>, String> {
     if !skills_dir.exists() {
-        return Ok("(no skills saved yet)".to_string());
+        return Ok(Vec::new());
     }
 
     let read_dir = fs::read_dir(skills_dir)
         .map_err(|e| format!("failed to read skills directory {}: {e}", skills_dir.display()))?;
 
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut files: Vec<(String, String, PathBuf)> = Vec::new();
     for entry in read_dir {
         let entry = entry.map_err(|e| format!("failed to read skills entry: {e}"))?;
         let path = entry.path();
@@ -78,22 +85,57 @@ pub fn build_skills_index(skills_dir: &Path) -> Result<String, String> {
             .strip_suffix(".sh")
             .unwrap_or(file_name)
             .to_string();
-        files.push((skill_name, path));
+        files.push((skill_name, file_name.to_string(), path));
     }
 
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    if files.is_empty() {
+    let mut summaries = Vec::with_capacity(files.len());
+    for (name, file_name, path) in files {
+        let content = fs::read_to_string(&path).unwrap_or_default();
+        let description = extract_first_comment(&content);
+        summaries.push(SkillSummary {
+            name,
+            file_name,
+            description,
+        });
+    }
+
+    Ok(summaries)
+}
+
+/// Scans `skills/` in deterministic sorted order and returns a compact 1-line-per-skill index
+/// with NO volatile counters so the fixed system prompt prefix stays cache-friendly.
+pub fn build_skills_index(skills_dir: &Path) -> Result<String, String> {
+    let summaries = list_skills(skills_dir)?;
+    if summaries.is_empty() {
         return Ok("(no skills saved yet)".to_string());
     }
 
-    let mut lines = Vec::with_capacity(files.len());
-    for (name, path) in files {
-        let content = fs::read_to_string(&path).unwrap_or_default();
-        let desc = extract_first_comment(&content);
-        lines.push(format!("- {name}: {desc}"));
+    let lines: Vec<String> = summaries
+        .into_iter()
+        .map(|s| format!("- {}: {}", s.name, s.description))
+        .collect();
+    Ok(lines.join("\n"))
+}
+
+/// Formats `skills/` for `/skills` CLI display with usage counts from `state.db`.
+pub fn format_skills_with_usage(
+    skills_dir: &Path,
+    usage_counts: &HashMap<String, i64>,
+) -> Result<String, String> {
+    let summaries = list_skills(skills_dir)?;
+    if summaries.is_empty() {
+        return Ok("(no skills saved yet)".to_string());
     }
 
+    let lines: Vec<String> = summaries
+        .into_iter()
+        .map(|s| {
+            let uses = usage_counts.get(&s.name).copied().unwrap_or(0);
+            format!("{} (uses: {}) — {}", s.file_name, uses, s.description)
+        })
+        .collect();
     Ok(lines.join("\n"))
 }
 
@@ -262,6 +304,14 @@ mod tests {
 
         let body = read_skill(&dir, "git-brief").expect("read");
         assert!(body.starts_with("#!/usr/bin/env bash\n# Print branch, status, and last 5 commits\n"));
+
+        let mut counts = HashMap::new();
+        counts.insert("git-brief".to_string(), 3);
+        let formatted = format_skills_with_usage(&dir, &counts).expect("format with usage");
+        assert_eq!(
+            formatted,
+            "git-brief.sh (uses: 3) — Print branch, status, and last 5 commits"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

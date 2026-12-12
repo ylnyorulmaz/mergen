@@ -1,4 +1,5 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -18,6 +19,14 @@ pub struct Checkpoint {
     pub status: String,
     pub step: String,
     pub updated_at: String,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillUsage {
+    pub name: String,
+    pub use_count: i64,
+    pub last_used_at: String,
 }
 
 /// Reads `MEMORY.md` (hot memory) and caps it at ~60 lines to keep the fixed prompt prefix lean.
@@ -85,6 +94,12 @@ impl MemoryStore {
                  status TEXT NOT NULL,
                  step TEXT NOT NULL,
                  updated_at TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS skill_usage (
+                 name TEXT PRIMARY KEY,
+                 use_count INTEGER NOT NULL,
+                 last_used_at TEXT NOT NULL
              );",
         )
         .map_err(|e| format!("failed to initialize SQLite schema: {e}"))?;
@@ -92,6 +107,17 @@ impl MemoryStore {
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    pub fn current_utc_timestamp(&self) -> Result<String, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "memory database lock poisoned".to_string())?;
+        conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')", [], |row| {
+            row.get(0)
+        })
+        .map_err(|e| format!("failed to compute UTC timestamp: {e}"))
     }
 
     pub fn remember(&self, topic: &str, fact: &str) -> Result<String, String> {
@@ -147,6 +173,13 @@ impl MemoryStore {
     }
 
     pub fn create_checkpoint(&self, task: &str, step: &str) -> Result<i64, String> {
+        let task = task.trim();
+        let step = step.trim();
+        if task.is_empty() {
+            return Err("checkpoint `task` must be non-empty".to_string());
+        }
+        let step_val = if step.is_empty() { "initialized" } else { step };
+
         let conn = self
             .conn
             .lock()
@@ -154,8 +187,8 @@ impl MemoryStore {
 
         conn.execute(
             "INSERT INTO checkpoints (task, status, step, updated_at)
-             VALUES (?1, 'running', ?2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
-            params![truncate_summary(task, 240), truncate_summary(step, 160)],
+             VALUES (?1, 'in_progress', ?2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+            params![truncate_summary(task, 240), truncate_summary(step_val, 160)],
         )
         .map_err(|e| format!("failed to create checkpoint: {e}"))?;
 
@@ -163,20 +196,97 @@ impl MemoryStore {
     }
 
     pub fn update_checkpoint(&self, id: i64, status: &str, step: &str) -> Result<(), String> {
+        let status = status.trim();
+        if !matches!(status, "in_progress" | "completed" | "failed") {
+            return Err(format!(
+                "invalid checkpoint status `{status}`: must be one of `in_progress`, `completed`, `failed`"
+            ));
+        }
+        let step = step.trim();
+        if step.is_empty() {
+            return Err("checkpoint `step` must be non-empty".to_string());
+        }
+
         let conn = self
             .conn
             .lock()
             .map_err(|_| "memory database lock poisoned".to_string())?;
 
-        conn.execute(
-            "UPDATE checkpoints
-             SET status = ?1, step = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-             WHERE id = ?3",
-            params![status, truncate_summary(step, 160), id],
-        )
-        .map_err(|e| format!("failed to update checkpoint #{id}: {e}"))?;
+        let rows = conn
+            .execute(
+                "UPDATE checkpoints
+                 SET status = ?1, step = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 WHERE id = ?3",
+                params![status, truncate_summary(step, 160), id],
+            )
+            .map_err(|e| format!("failed to update checkpoint #{id}: {e}"))?;
+
+        if rows == 0 {
+            return Err(format!("checkpoint #{id} not found"));
+        }
 
         Ok(())
+    }
+
+    pub fn in_progress_checkpoints(&self) -> Result<Vec<Checkpoint>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "memory database lock poisoned".to_string())?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, task, status, step, updated_at
+                 FROM checkpoints
+                 WHERE status = 'in_progress'
+                 ORDER BY id DESC",
+            )
+            .map_err(|e| format!("failed to prepare in_progress checkpoint query: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Checkpoint {
+                    id: row.get(0)?,
+                    task: row.get(1)?,
+                    status: row.get(2)?,
+                    step: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            })
+            .map_err(|e| format!("failed to query in_progress checkpoints: {e}"))?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|e| format!("failed to read checkpoint row: {e}"))?);
+        }
+        Ok(items)
+    }
+
+    pub fn latest_in_progress_checkpoint(&self) -> Result<Option<Checkpoint>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "memory database lock poisoned".to_string())?;
+
+        conn.query_row(
+            "SELECT id, task, status, step, updated_at
+             FROM checkpoints
+             WHERE status = 'in_progress'
+             ORDER BY id DESC
+             LIMIT 1",
+            [],
+            |row| {
+                Ok(Checkpoint {
+                    id: row.get(0)?,
+                    task: row.get(1)?,
+                    status: row.get(2)?,
+                    step: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("failed to query latest in_progress checkpoint: {e}"))
     }
 
     pub fn recent_checkpoints(&self, limit: usize) -> Result<Vec<Checkpoint>, String> {
@@ -213,6 +323,88 @@ impl MemoryStore {
         }
         Ok(items)
     }
+
+    pub fn record_skill_usage(&self, name: &str) -> Result<i64, String> {
+        let canonical = normalize_skill_key(name);
+        if canonical.is_empty() {
+            return Err("skill name cannot be empty".to_string());
+        }
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "memory database lock poisoned".to_string())?;
+
+        conn.execute(
+            "INSERT INTO skill_usage (name, use_count, last_used_at)
+             VALUES (?1, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+             ON CONFLICT(name) DO UPDATE SET
+                 use_count = use_count + 1,
+                 last_used_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
+            params![canonical],
+        )
+        .map_err(|e| format!("failed to record skill usage for `{canonical}`: {e}"))?;
+
+        conn.query_row(
+            "SELECT use_count FROM skill_usage WHERE name = ?1",
+            params![canonical],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("failed to read updated skill usage for `{canonical}`: {e}"))
+    }
+
+    pub fn get_skill_usage_counts(&self) -> Result<HashMap<String, i64>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "memory database lock poisoned".to_string())?;
+
+        let mut stmt = conn
+            .prepare("SELECT name, use_count FROM skill_usage")
+            .map_err(|e| format!("failed to prepare skill_usage query: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| format!("failed to query skill_usage: {e}"))?;
+
+        let mut counts = HashMap::new();
+        for row in rows {
+            let (name, count) =
+                row.map_err(|e| format!("failed to decode skill_usage row: {e}"))?;
+            counts.insert(name, count);
+        }
+        Ok(counts)
+    }
+
+    #[cfg(test)]
+    pub fn get_skill_usage(&self, name: &str) -> Result<Option<SkillUsage>, String> {
+        let canonical = normalize_skill_key(name);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "memory database lock poisoned".to_string())?;
+
+        conn.query_row(
+            "SELECT name, use_count, last_used_at FROM skill_usage WHERE name = ?1",
+            params![canonical],
+            |row| {
+                Ok(SkillUsage {
+                    name: row.get(0)?,
+                    use_count: row.get(1)?,
+                    last_used_at: row.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("failed to query skill usage: {e}"))
+    }
+}
+
+fn normalize_skill_key(name: &str) -> &str {
+    let trimmed = name.trim();
+    trimmed.strip_suffix(".sh").unwrap_or(trimmed)
 }
 
 fn run_fts_query(
@@ -303,20 +495,64 @@ mod tests {
     }
 
     #[test]
-    fn checkpoints_lifecycle() {
+    fn checkpoints_lifecycle_and_in_progress_recovery() {
         let store = MemoryStore::open_in_memory().expect("in-memory store");
-        let id = store
-            .create_checkpoint("build release binary", "init")
-            .expect("create");
+        let id1 = store
+            .create_checkpoint("migrate database schema", "step 1: backup")
+            .expect("create cp1");
+        let id2 = store
+            .create_checkpoint("build release binary", "step 1: cargo check")
+            .expect("create cp2");
+
+        let active = store.in_progress_checkpoints().expect("in_progress query");
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].id, id2);
+        assert_eq!(active[0].status, "in_progress");
+        assert_eq!(active[1].id, id1);
+
+        // Reject invalid status
+        assert!(store.update_checkpoint(id2, "unknown", "bad").is_err());
+
+        // Complete cp2 -> only cp1 remains in_progress
         store
-            .update_checkpoint(id, "completed", "cargo check passed")
-            .expect("update");
+            .update_checkpoint(id2, "completed", "cargo build --release passed")
+            .expect("complete cp2");
+
+        let latest = store
+            .latest_in_progress_checkpoint()
+            .expect("latest in_progress")
+            .expect("cp1 should still be in_progress");
+        assert_eq!(latest.id, id1);
+        assert_eq!(latest.task, "migrate database schema");
+        assert_eq!(latest.step, "step 1: backup");
 
         let list = store.recent_checkpoints(5).expect("list");
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, id);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, id2);
         assert_eq!(list[0].status, "completed");
-        assert_eq!(list[0].step, "cargo check passed");
+        assert_eq!(list[0].step, "cargo build --release passed");
+    }
+
+    #[test]
+    fn skill_usage_increments_and_normalizes_suffix() {
+        let store = MemoryStore::open_in_memory().expect("in-memory store");
+        assert_eq!(store.record_skill_usage("check_disk").expect("1st use"), 1);
+        assert_eq!(
+            store.record_skill_usage("check_disk.sh").expect("2nd use"),
+            2
+        );
+        assert_eq!(store.record_skill_usage("check_disk").expect("3rd use"), 3);
+
+        let usage = store
+            .get_skill_usage("check_disk")
+            .expect("query")
+            .expect("usage row present");
+        assert_eq!(usage.name, "check_disk");
+        assert_eq!(usage.use_count, 3);
+        assert!(!usage.last_used_at.is_empty());
+
+        let counts = store.get_skill_usage_counts().expect("counts map");
+        assert_eq!(counts.get("check_disk"), Some(&3));
     }
 
     #[test]

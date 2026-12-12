@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 const HEAD_PREVIEW_LINES: usize = 15;
@@ -18,8 +19,15 @@ static OFFLOAD_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct ToolContext<'a> {
     pub memory: &'a MemoryStore,
     pub skills_dir: &'a Path,
+    pub planning_dir: &'a Path,
     pub max_output_lines: usize,
     pub max_output_chars: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolExecution {
+    pub output: String,
+    pub is_error: bool,
 }
 
 /// OpenAI-compatible function tool definitions exposed to the model.
@@ -175,6 +183,57 @@ pub fn tool_definitions() -> Value {
                     "required": ["name"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "checkpoint_start",
+                "description": "Start a crash-safe checkpoint for a multi-step or long-running task (NEVER call for simple 1-turn queries). Writes .planning/task_plan.md and .planning/progress.md and inserts an in_progress row in state.db. Returns the checkpoint id.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task": {
+                            "type": "string",
+                            "description": "Short task title describing the multi-step goal."
+                        },
+                        "plan_markdown": {
+                            "type": "string",
+                            "description": "Markdown checklist/plan saved to .planning/task_plan.md."
+                        }
+                    },
+                    "required": ["task", "plan_markdown"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "checkpoint_update",
+                "description": "Update an existing multi-step task checkpoint in state.db and append a timestamped progress note to .planning/progress.md.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": {
+                            "type": "integer",
+                            "description": "Checkpoint ID returned by checkpoint_start."
+                        },
+                        "status": {
+                            "type": "string",
+                            "enum": ["in_progress", "completed", "failed"],
+                            "description": "Updated checkpoint status."
+                        },
+                        "step": {
+                            "type": "string",
+                            "description": "Short label of the current or completed step."
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "Concise progress note appended with a UTC timestamp to .planning/progress.md."
+                        }
+                    },
+                    "required": ["id", "status", "step", "note"]
+                }
+            }
         }
     ])
 }
@@ -222,12 +281,38 @@ struct ReadSkillArgs {
     name: String,
 }
 
-pub async fn execute_tool(name: &str, args_json: &str, ctx: &ToolContext<'_>) -> String {
+#[derive(Deserialize)]
+struct CheckpointStartArgs {
+    task: String,
+    plan_markdown: String,
+}
+
+#[derive(Deserialize)]
+struct CheckpointUpdateArgs {
+    id: i64,
+    status: String,
+    step: String,
+    note: String,
+}
+
+pub async fn execute_tool(name: &str, args_json: &str, ctx: &ToolContext<'_>) -> ToolExecution {
+    if name == "bash_exec" {
+        return match serde_json::from_str::<BashExecArgs>(args_json) {
+            Ok(args) => match run_bash_exec(args, ctx).await {
+                Ok(exec) => exec,
+                Err(err) => ToolExecution {
+                    output: format!("ERROR: {err}"),
+                    is_error: true,
+                },
+            },
+            Err(e) => ToolExecution {
+                output: format!("ERROR: invalid arguments for bash_exec: {e}"),
+                is_error: true,
+            },
+        };
+    }
+
     let result = match name {
-        "bash_exec" => match serde_json::from_str::<BashExecArgs>(args_json) {
-            Ok(args) => run_bash_exec(args, ctx).await,
-            Err(e) => Err(format!("invalid arguments for bash_exec: {e}")),
-        },
         "read_file" => match serde_json::from_str::<ReadFileArgs>(args_json) {
             Ok(args) => run_read_file(args, ctx).await,
             Err(e) => Err(format!("invalid arguments for read_file: {e}")),
@@ -245,19 +330,35 @@ pub async fn execute_tool(name: &str, args_json: &str, ctx: &ToolContext<'_>) ->
             Err(e) => Err(format!("invalid arguments for recall: {e}")),
         },
         "save_skill" => match serde_json::from_str::<SaveSkillArgs>(args_json) {
-            Ok(args) => skills::save_skill(ctx.skills_dir, &args.name, &args.description, &args.script),
+            Ok(args) => {
+                skills::save_skill(ctx.skills_dir, &args.name, &args.description, &args.script)
+            }
             Err(e) => Err(format!("invalid arguments for save_skill: {e}")),
         },
         "read_skill" => match serde_json::from_str::<ReadSkillArgs>(args_json) {
-            Ok(args) => skills::read_skill(ctx.skills_dir, &args.name),
+            Ok(args) => run_read_skill(args, ctx),
             Err(e) => Err(format!("invalid arguments for read_skill: {e}")),
+        },
+        "checkpoint_start" => match serde_json::from_str::<CheckpointStartArgs>(args_json) {
+            Ok(args) => run_checkpoint_start(args, ctx).await,
+            Err(e) => Err(format!("invalid arguments for checkpoint_start: {e}")),
+        },
+        "checkpoint_update" => match serde_json::from_str::<CheckpointUpdateArgs>(args_json) {
+            Ok(args) => run_checkpoint_update(args, ctx).await,
+            Err(e) => Err(format!("invalid arguments for checkpoint_update: {e}")),
         },
         other => Err(format!("unknown tool `{other}`")),
     };
 
     match result {
-        Ok(output) => output,
-        Err(err) => format!("ERROR: {err}"),
+        Ok(output) => ToolExecution {
+            output,
+            is_error: false,
+        },
+        Err(err) => ToolExecution {
+            output: format!("ERROR: {err}"),
+            is_error: true,
+        },
     }
 }
 
@@ -391,7 +492,10 @@ fn collapse_whitespace(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
+async fn run_bash_exec(
+    args: BashExecArgs,
+    ctx: &ToolContext<'_>,
+) -> Result<ToolExecution, String> {
     check_safety_guard(&args.command)?;
 
     let timeout_secs = args
@@ -407,11 +511,12 @@ async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<Stri
         .map_err(|_| format!("command timed out after {timeout_secs}s"))?
         .map_err(|e| format!("failed to spawn bash: {e}"))?;
 
+    let is_error = !output.status.success();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     let mut combined = String::new();
-    if !output.status.success() {
+    if is_error {
         let code = output
             .status
             .code()
@@ -429,10 +534,17 @@ async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<Stri
     }
 
     if combined.trim().is_empty() {
-        return Ok("(no output)".to_string());
+        return Ok(ToolExecution {
+            output: "(no output)".to_string(),
+            is_error,
+        });
     }
 
-    clip_or_offload_output(&combined, ctx.max_output_lines, ctx.max_output_chars)
+    let rendered = clip_or_offload_output(&combined, ctx.max_output_lines, ctx.max_output_chars)?;
+    Ok(ToolExecution {
+        output: rendered,
+        is_error,
+    })
 }
 
 /// Clips stdout+stderr when it exceeds `max_lines` (default 40) or `max_chars` (default 4000):
@@ -584,6 +696,106 @@ fn run_recall(args: RecallArgs, ctx: &ToolContext<'_>) -> Result<String, String>
     Ok(formatted)
 }
 
+fn run_read_skill(args: ReadSkillArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
+    let content = skills::read_skill(ctx.skills_dir, &args.name)?;
+    let canonical = skills::sanitize_skill_name(&args.name)?;
+    ctx.memory.record_skill_usage(&canonical)?;
+    Ok(content)
+}
+
+async fn run_checkpoint_start(
+    args: CheckpointStartArgs,
+    ctx: &ToolContext<'_>,
+) -> Result<String, String> {
+    let task = args.task.trim();
+    let plan = args.plan_markdown.trim();
+    if task.is_empty() {
+        return Err("checkpoint_start requires a non-empty `task`".to_string());
+    }
+    if plan.is_empty() {
+        return Err("checkpoint_start requires a non-empty `plan_markdown`".to_string());
+    }
+
+    tokio::fs::create_dir_all(ctx.planning_dir)
+        .await
+        .map_err(|e| {
+            format!(
+                "failed to create planning directory `{}`: {e}",
+                ctx.planning_dir.display()
+            )
+        })?;
+
+    let id = ctx.memory.create_checkpoint(task, "initialized")?;
+    let ts = ctx.memory.current_utc_timestamp()?;
+
+    let plan_path = ctx.planning_dir.join("task_plan.md");
+    let progress_path = ctx.planning_dir.join("progress.md");
+
+    let plan_doc = format!(
+        "# Task Plan (Checkpoint #{id})\n\n- **Task:** {task}\n- **Started:** {ts}\n\n{plan}\n"
+    );
+    tokio::fs::write(&plan_path, plan_doc)
+        .await
+        .map_err(|e| format!("failed to write `{}`: {e}", plan_path.display()))?;
+
+    let progress_doc = format!(
+        "# Progress Log (Checkpoint #{id})\n\n- [{ts}] [in_progress] initialized — Started task: {task}\n"
+    );
+    tokio::fs::write(&progress_path, progress_doc)
+        .await
+        .map_err(|e| format!("failed to write `{}`: {e}", progress_path.display()))?;
+
+    Ok(format!(
+        "Checkpoint #{id} started (status: in_progress). Wrote {} and {}.",
+        plan_path.display(),
+        progress_path.display()
+    ))
+}
+
+async fn run_checkpoint_update(
+    args: CheckpointUpdateArgs,
+    ctx: &ToolContext<'_>,
+) -> Result<String, String> {
+    let status = args.status.trim();
+    let step = args.step.trim();
+    let note = args.note.trim();
+
+    ctx.memory.update_checkpoint(args.id, status, step)?;
+    let ts = ctx.memory.current_utc_timestamp()?;
+
+    tokio::fs::create_dir_all(ctx.planning_dir)
+        .await
+        .map_err(|e| {
+            format!(
+                "failed to create planning directory `{}`: {e}",
+                ctx.planning_dir.display()
+            )
+        })?;
+
+    let progress_path = ctx.planning_dir.join("progress.md");
+    let entry = format!(
+        "- [{ts}] [checkpoint #{} | {status}] {step} — {}\n",
+        args.id,
+        if note.is_empty() { "(no note)" } else { note }
+    );
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&progress_path)
+        .await
+        .map_err(|e| format!("failed to open `{}`: {e}", progress_path.display()))?;
+    file.write_all(entry.as_bytes())
+        .await
+        .map_err(|e| format!("failed to append to `{}`: {e}", progress_path.display()))?;
+
+    Ok(format!(
+        "Updated checkpoint #{} -> status={status}, step=`{step}`, appended note to {}.",
+        args.id,
+        progress_path.display()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,5 +862,95 @@ mod tests {
         let full = std::fs::read_to_string(saved_path).expect("temp file readable");
         assert_eq!(full, long);
         let _ = std::fs::remove_file(saved_path);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_tools_write_planning_files_and_update_sqlite() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!("zerohermes_cp_test_{nanos}"));
+        let skills_dir = tmp_root.join("skills");
+        let planning_dir = tmp_root.join(".planning");
+        let store = MemoryStore::open_in_memory().expect("in-memory store");
+        let ctx = ToolContext {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+        };
+
+        let start_res = execute_tool(
+            "checkpoint_start",
+            r#"{"task":"Upgrade to v0.2","plan_markdown":"- [ ] Telemetry\n- [ ] Loop breaker"}"#,
+            &ctx,
+        )
+        .await;
+        assert!(!start_res.is_error, "unexpected error: {}", start_res.output);
+        assert!(start_res.output.contains("Checkpoint #1"));
+
+        let plan_text =
+            std::fs::read_to_string(planning_dir.join("task_plan.md")).expect("task_plan.md");
+        assert!(plan_text.contains("Upgrade to v0.2"));
+        assert!(plan_text.contains("Loop breaker"));
+
+        let active = store.latest_in_progress_checkpoint().unwrap().unwrap();
+        assert_eq!(active.id, 1);
+        assert_eq!(active.status, "in_progress");
+
+        let upd_res = execute_tool(
+            "checkpoint_update",
+            r#"{"id":1,"status":"completed","step":"verified","note":"All unit tests green"}"#,
+            &ctx,
+        )
+        .await;
+        assert!(!upd_res.is_error, "unexpected error: {}", upd_res.output);
+
+        let progress_text =
+            std::fs::read_to_string(planning_dir.join("progress.md")).expect("progress.md");
+        assert!(progress_text.contains("[checkpoint #1 | completed] verified — All unit tests green"));
+        assert!(store.latest_in_progress_checkpoint().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn read_skill_increments_skill_usage_only_on_success() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!("zerohermes_skill_usage_test_{nanos}"));
+        let skills_dir = tmp_root.join("skills");
+        let planning_dir = tmp_root.join(".planning");
+        let store = MemoryStore::open_in_memory().expect("in-memory store");
+        let ctx = ToolContext {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+        };
+
+        skills::save_skill(&skills_dir, "check_disk", "Inspect disk space", "df -h")
+            .expect("save skill");
+
+        // Missing skill must NOT record usage
+        let missing = execute_tool("read_skill", r#"{"name":"nonexistent"}"#, &ctx).await;
+        assert!(missing.is_error);
+        assert!(store.get_skill_usage_counts().unwrap().is_empty());
+
+        // Successful reads increment usage counter
+        let first = execute_tool("read_skill", r#"{"name":"check_disk"}"#, &ctx).await;
+        assert!(!first.is_error);
+        let second = execute_tool("read_skill", r#"{"name":"check_disk.sh"}"#, &ctx).await;
+        assert!(!second.is_error);
+
+        let counts = store.get_skill_usage_counts().unwrap();
+        assert_eq!(counts.get("check_disk"), Some(&2));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }
