@@ -6,3 +6,6 @@ mergen.toml
 zerohermes.toml
 .planning/
 /tmp/
+mergen.db
+mergen.db-wal
+mergen.db-shm
