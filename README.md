@@ -114,6 +114,23 @@ When a token is set, every API endpoint requires `Authorization: Bearer <token>`
 - Session panel with the active model and `subagent_model`, plus an in-session model override (the config file is never modified)
 - Loaded `SKILL.md` playbooks and the skill index
 - Active `mergen/*` Git worktrees
+- **Settings panel (v0.7.1):** edit the provider, base URL, model, subagent model and API key, or edit the raw `mergen.toml` directly. Changes are written to the config file atomically (mode `0600`) and hot-reloaded into the running session — no restart needed.
+
+**Settings panel (v0.7.1).** The `settings` button in the header opens a panel with two tabs:
+
+- **general** — provider preset, base URL, model, subagent model and the API key
+- **raw mergen.toml** — the configuration file verbatim, for anything the form does not cover
+
+The API key is **write-only**: the server never sends it back to the browser. The panel only shows whether a key is configured, where it comes from (`env` or `config`) and a masked hint with the last four characters. The raw TOML view masks the `api_key` value as well, and saving it back keeps the stored key instead of overwriting it with the mask.
+
+**API.** The panel is a thin client over two endpoints, both protected by the same `MERGEN_WEB_TOKEN` bearer auth as the rest of the API:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/config` | active provider, base URL, model, subagent model, config path, masked key info |
+| `POST` | `/api/config` | update the configuration (`provider`/`base_url`/`model`/`subagent_model`/`api_key`, or `raw_config` with TOML text) |
+
+A malformed `raw_config` is rejected with `400` and the file is left untouched. An empty `api_key` keeps the current key.
 
 **Feature flag.** The web code lives behind the `web` Cargo feature, which is on by default. Build a pure headless binary with no web code linked in at all:
 

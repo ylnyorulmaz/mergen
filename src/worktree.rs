@@ -138,7 +138,10 @@ fn generate_short_id() -> String {
 }
 
 fn is_primary_branch(branch: &str) -> bool {
-    let normalized = branch.trim().strip_prefix("refs/heads/").unwrap_or(branch.trim());
+    let normalized = branch
+        .trim()
+        .strip_prefix("refs/heads/")
+        .unwrap_or(branch.trim());
     matches!(normalized, "main" | "master")
 }
 
@@ -218,8 +221,8 @@ pub fn worktree_summary(worktree_path: &Path) -> Result<String, String> {
 
     let status_out = run_git(worktree_path, &["status", "--short"])?;
     let diff_out = run_git(worktree_path, &["diff", "--stat"])?;
-    let cached_diff_out = run_git(worktree_path, &["diff", "--cached", "--stat"])
-        .unwrap_or_default();
+    let cached_diff_out =
+        run_git(worktree_path, &["diff", "--cached", "--stat"]).unwrap_or_default();
 
     let status_trimmed = status_out.trim_end();
     let diff_trimmed = diff_out.trim_end();
@@ -496,7 +499,10 @@ mod tests {
     #[test]
     fn sanitize_slug_strips_metacharacters_and_traversal() {
         assert_eq!(sanitize_slug("Add Auth / JWT!"), "add-auth-jwt");
-        assert_eq!(sanitize_slug("../../etc/passwd; rm -rf /"), "etc-passwd-rm-rf");
+        assert_eq!(
+            sanitize_slug("../../etc/passwd; rm -rf /"),
+            "etc-passwd-rm-rf"
+        );
         assert_eq!(sanitize_slug("   ---   "), "task");
         assert_eq!(sanitize_slug("Fix_Bug#42"), "fix-bug-42");
         let long = "a".repeat(80);
@@ -528,7 +534,9 @@ mod tests {
         let wt = create_worktree(&repo, "Refactor Parser!").expect("create_worktree");
         assert!(wt.branch.starts_with("mergen/refactor-parser-"));
         assert!(wt.path.is_dir());
-        assert!(wt.path.starts_with(std::env::temp_dir().join(WORKTREES_TEMP_SUBDIR)));
+        assert!(wt
+            .path
+            .starts_with(std::env::temp_dir().join(WORKTREES_TEMP_SUBDIR)));
 
         // List returns only mergen/ worktrees
         let listed = list_worktrees(&repo).expect("list_worktrees");

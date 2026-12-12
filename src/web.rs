@@ -116,10 +116,15 @@ pub(crate) fn build_web_config(host: &str, port: u16) -> Result<WebConfig, Start
 
 /// Shared state for the web server.
 pub(crate) struct WebState {
-    pub(crate) resolved: ResolvedConfig,
+    /// The active configuration. It is replaced when the settings are saved so
+    /// the running session follows the file on disk.
+    pub(crate) resolved: tokio::sync::RwLock<ResolvedConfig>,
     pub(crate) memory: Arc<MemoryStore>,
-    pub(crate) client: Arc<dyn ChatBackend + Send + Sync>,
-    pub(crate) delegate: Arc<dyn ChatBackend + Send + Sync>,
+    /// The active LLM backend. It is replaced at runtime when the settings
+    /// are saved, so a provider/model/API-key change takes effect without
+    /// restarting the service.
+    pub(crate) client: tokio::sync::RwLock<Arc<dyn ChatBackend + Send + Sync>>,
+    pub(crate) delegate: tokio::sync::RwLock<Arc<dyn ChatBackend + Send + Sync>>,
     pub(crate) tools_schema: Value,
     pub(crate) base_cwd: PathBuf,
     pub(crate) session_id: String,
@@ -128,9 +133,16 @@ pub(crate) struct WebState {
     pub(crate) config: tokio::sync::Mutex<WebConfig>,
     /// Model selection for the running session: `(model, subagent_model)`.
     pub(crate) models: tokio::sync::Mutex<(String, Option<String>)>,
+    /// The configuration file backing this session, if one was found.
+    pub(crate) config_path: Option<PathBuf>,
 }
 
 impl WebState {
+    /// Returns a snapshot of the active configuration.
+    pub(crate) async fn resolved(&self) -> ResolvedConfig {
+        self.resolved.read().await.clone()
+    }
+
     /// Replaces the bearer token at runtime (from the web settings form).
     pub(crate) async fn set_token(&self, token: Option<String>) {
         let mut config = self.config.lock().await;
@@ -358,15 +370,265 @@ async fn status_payload(state: &WebState) -> Value {
 /// Builds the skills + playbook listing payload.
 async fn skills_payload(state: &WebState) -> Value {
     let counts = state.memory.get_skill_usage_counts().unwrap_or_default();
-    let skills = crate::skills::format_skills_with_usage(&state.resolved.skills_dir, &counts)
+    let resolved = state.resolved().await;
+    let skills = crate::skills::format_skills_with_usage(&resolved.skills_dir, &counts)
         .unwrap_or_else(|e| format!("[skills error] {e}"));
-    let playbooks = crate::playbooks::format_playbooks_list(
-        &state.base_cwd,
-        state.resolved.home_dir.as_deref(),
-    );
+    let playbooks =
+        crate::playbooks::format_playbooks_list(&state.base_cwd, resolved.home_dir.as_deref());
     json!({
         "skills": skills,
         "playbooks": playbooks,
+    })
+}
+
+/// A well-known provider preset offered in the settings panel.
+struct ProviderPreset {
+    id: &'static str,
+    label: &'static str,
+    base_url: &'static str,
+}
+
+/// The provider presets shown in the settings panel.
+const PROVIDER_PRESETS: &[ProviderPreset] = &[
+    ProviderPreset {
+        id: "openrouter",
+        label: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+    },
+    ProviderPreset {
+        id: "openai",
+        label: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+    },
+    ProviderPreset {
+        id: "anthropic",
+        label: "Anthropic-compatible",
+        base_url: "https://api.anthropic.com/v1",
+    },
+    ProviderPreset {
+        id: "deepseek",
+        label: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+    },
+    ProviderPreset {
+        id: "custom",
+        label: "Custom URL",
+        base_url: "",
+    },
+];
+
+/// Identifies the provider preset matching a base URL.
+fn detect_provider(base_url: &str) -> &'static str {
+    let lowered = base_url.trim().to_ascii_lowercase();
+    for preset in PROVIDER_PRESETS {
+        if preset.base_url.is_empty() {
+            continue;
+        }
+        if lowered == preset.base_url {
+            return preset.id;
+        }
+    }
+    if lowered.contains("openrouter.ai") {
+        return "openrouter";
+    }
+    if lowered.contains("api.openai.com") {
+        return "openai";
+    }
+    if lowered.contains("anthropic.com") {
+        return "anthropic";
+    }
+    if lowered.contains("deepseek.com") {
+        return "deepseek";
+    }
+    "custom"
+}
+
+/// Where the active API key comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiKeySource {
+    /// The key is read from an environment variable.
+    Env,
+    /// The key is stored in the configuration file.
+    Config,
+    /// No key is configured.
+    None,
+}
+
+impl ApiKeySource {
+    fn as_str(self) -> &'static str {
+        match self {
+            ApiKeySource::Env => "env",
+            ApiKeySource::Config => "config",
+            ApiKeySource::None => "none",
+        }
+    }
+}
+
+/// Masks an API key for display: only the last four characters are kept.
+///
+/// The key itself never leaves the server.
+fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let tail: String = trimmed
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("***{tail}")
+}
+
+/// Resolves the active API key and where it came from.
+///
+/// The order mirrors [`crate::config::resolve_api_key`]: a key stored in the
+/// configuration file wins over the environment.
+fn resolve_active_api_key(cfg: &crate::config::Config) -> (Option<String>, ApiKeySource) {
+    if let Some(key) = cfg.api_key.as_deref().map(str::trim) {
+        if !key.is_empty() {
+            return (Some(key.to_string()), ApiKeySource::Config);
+        }
+    }
+
+    let env_name = cfg.api_key_env.trim();
+    if !env_name.is_empty() {
+        if let Ok(value) = std::env::var(env_name) {
+            if !value.trim().is_empty() {
+                return (Some(value), ApiKeySource::Env);
+            }
+        }
+    }
+    // The fallback chain used by `resolve_api_key`.
+    if let Ok(value) = std::env::var("MERGEN_API_KEY") {
+        if !value.trim().is_empty() {
+            return (Some(value), ApiKeySource::Env);
+        }
+    }
+    (None, ApiKeySource::None)
+}
+
+/// Masks the API key inside a raw TOML document.
+///
+/// The settings panel shows the file verbatim so it can be edited, but the
+/// key must never reach the browser in clear text.
+fn mask_api_key_in_toml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        let key = trimmed.split('=').next().unwrap_or_default().trim();
+        if key != "api_key" {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+
+        let Some(eq) = line.find('=') else {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        };
+        let (head, tail) = line.split_at(eq + 1);
+        let value = tail.trim_start();
+        let indent = &tail[..tail.len() - value.len()];
+
+        out.push_str(head);
+        out.push_str(indent);
+        if let Some(rest) = value.strip_prefix('"') {
+            match rest.find('"') {
+                Some(end) => {
+                    out.push('"');
+                    out.push_str(&mask_api_key(&rest[..end]));
+                    out.push('"');
+                    out.push_str(&rest[end + 1..]);
+                }
+                None => {
+                    out.push_str(value);
+                }
+            }
+        } else {
+            out.push_str(value);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// True when a key value is a mask produced by [`mask_api_key`].
+fn is_masked_key(value: &str) -> bool {
+    value.trim().starts_with("***")
+}
+
+/// Restores the real key when the raw editor sent back a masked value.
+///
+/// Without this the user would overwrite the stored key with `***a1b2` the
+/// first time they saved the raw form.
+fn restore_masked_key(cfg: &mut crate::config::Config, previous: &crate::config::Config) {
+    let masked = cfg
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(is_masked_key);
+    if !masked {
+        return;
+    }
+    match previous.api_key.clone() {
+        Some(real) => cfg.api_key = Some(real),
+        None => cfg.api_key = None,
+    }
+}
+
+/// Reads the raw configuration file of the running session.
+///
+/// The API key inside the document is masked before it leaves the server.
+fn read_raw_config(state: &WebState) -> (Option<String>, Option<PathBuf>) {
+    let Some(path) = state.config_path.clone() else {
+        return (None, None);
+    };
+    let raw = std::fs::read_to_string(&path).ok();
+    let raw = raw.map(|text| mask_api_key_in_toml(&text));
+    (raw, Some(path))
+}
+
+/// Builds the `GET /api/config` payload.
+///
+/// The configuration file is the single source of truth: when it exists its
+/// contents are reported, so the panel always shows what is on disk even if
+/// the file was edited outside the browser.
+///
+/// The API key is never returned in clear text: only a boolean, a masked
+/// hint and the origin of the key are exposed.
+async fn config_payload(state: &WebState) -> Value {
+    let (raw_config, config_path) = read_raw_config(state);
+
+    // Prefer the file; fall back to the configuration of the running session.
+    let file_cfg = match (&raw_config, &config_path) {
+        (Some(raw), _) => crate::config::parse_config_toml(raw).ok(),
+        _ => None,
+    };
+    let session_cfg = state.resolved().await.cfg;
+    let cfg = file_cfg.unwrap_or(session_cfg);
+
+    let (api_key, source) = resolve_active_api_key(&cfg);
+
+    json!({
+        "provider": detect_provider(&cfg.api_url),
+        "base_url": cfg.api_url,
+        "model": cfg.model,
+        "subagent_model": cfg.subagent_model,
+        "api_key_env": cfg.api_key_env,
+        "api_key_set": api_key.is_some(),
+        "api_key_hint": api_key.as_deref().map(mask_api_key).unwrap_or_default(),
+        "api_key_source": source.as_str(),
+        "config_path": config_path.map(|p| p.display().to_string()),
+        "raw_config": raw_config.unwrap_or_default(),
+        "providers": PROVIDER_PRESETS
+            .iter()
+            .map(|p| json!({ "id": p.id, "label": p.label, "base_url": p.base_url }))
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -375,6 +637,192 @@ fn worktrees_payload(state: &WebState) -> Value {
     json!({
         "worktrees": crate::handle_worktrees_command(&state.base_cwd, &state.base_cwd),
     })
+}
+
+/// The outcome of a settings save.
+enum ConfigUpdate {
+    /// The structured form was applied.
+    Structured,
+    /// The raw TOML form was applied.
+    Raw,
+}
+
+/// Reads the current configuration file, falling back to the in-memory config.
+async fn current_config_text(state: &WebState) -> String {
+    if let Some(path) = state.config_path.as_ref() {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            return raw;
+        }
+    }
+    let resolved = state.resolved().await;
+    crate::config::config_to_toml(&resolved.cfg).unwrap_or_default()
+}
+
+/// Applies a new configuration to the running session.
+///
+/// The LLM backend is rebuilt so the next message immediately uses the new
+/// provider, model and API key; the service does not need a restart.
+async fn apply_config_to_session(
+    state: &WebState,
+    cfg: crate::config::Config,
+    api_key_override: Option<String>,
+) -> Result<(), String> {
+    // The key entered in the panel is kept in the session config only when it
+    // is not stored in the file.
+    let mut effective = cfg.clone();
+    if let Some(key) = api_key_override {
+        effective.api_key = Some(key);
+    }
+
+    let client = crate::LlmClient::from_config(&effective, false)
+        .map_err(|e| format!("failed to apply the new configuration: {e}"))?;
+    let delegate = match effective.subagent_model.as_deref().map(str::trim) {
+        Some(model) if !model.is_empty() => {
+            let mut delegate_cfg = effective.clone();
+            delegate_cfg.model = model.to_string();
+            crate::LlmClient::from_config(&delegate_cfg, false)
+                .map_err(|e| format!("failed to apply the new delegate model: {e}"))?
+        }
+        _ => client.clone_for_delegate(),
+    };
+
+    {
+        let mut slot = state.client.write().await;
+        *slot = Arc::new(client);
+    }
+    {
+        let mut slot = state.delegate.write().await;
+        *slot = Arc::new(delegate);
+    }
+
+    // The in-memory configuration follows the file so the status payload and
+    // the settings panel stay in sync.
+    {
+        let mut resolved = state.resolved.write().await;
+        resolved.cfg = effective.clone();
+    }
+
+    state
+        .set_models(
+            Some(effective.model.clone()),
+            effective.subagent_model.clone(),
+        )
+        .await;
+
+    Ok(())
+}
+
+/// Applies the structured settings form.
+///
+/// `api_key` may be omitted or empty, in which case the existing key is kept.
+async fn apply_structured_update(state: &WebState, payload: &Value) -> Result<(), String> {
+    let mut cfg =
+        crate::config::parse_config_toml(&current_config_text(state).await).map_err(|e| {
+            format!(
+                "the current configuration file is not valid TOML: {}",
+                e.message
+            )
+        })?;
+
+    if let Some(base_url) = payload.get("base_url").and_then(Value::as_str) {
+        let trimmed = base_url.trim();
+        if !trimmed.is_empty() {
+            cfg.api_url = trimmed.to_string();
+        }
+    } else if let Some(provider) = payload.get("provider").and_then(Value::as_str) {
+        if let Some(preset) = PROVIDER_PRESETS
+            .iter()
+            .find(|p| p.id == provider && !p.base_url.is_empty())
+        {
+            cfg.api_url = preset.base_url.to_string();
+        }
+    }
+
+    if let Some(model) = payload.get("model").and_then(Value::as_str) {
+        let trimmed = model.trim();
+        if !trimmed.is_empty() {
+            cfg.model = trimmed.to_string();
+        }
+    }
+
+    // An absent field keeps the current value; an empty one clears it.
+    if let Some(value) = payload.get("subagent_model").and_then(Value::as_str) {
+        let trimmed = value.trim();
+        cfg.subagent_model = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    // An empty key means "keep the current one".
+    let api_key = payload
+        .get("api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string);
+
+    // A new key is persisted to the configuration file so it survives a
+    // restart. The file is written with `0600` permissions.
+    if let Some(key) = api_key.as_ref() {
+        cfg.api_key = Some(key.clone());
+    }
+
+    write_config(state, &cfg)?;
+    apply_config_to_session(state, cfg, api_key).await
+}
+
+/// Writes the configuration to disk, atomically and with `0600` permissions.
+fn write_config(state: &WebState, cfg: &crate::config::Config) -> Result<(), String> {
+    let Some(path) = state.config_path.as_ref() else {
+        return Err(
+            "no configuration file was found for this session; set `MERGEN_CONFIG` or create a `mergen.toml`"
+                .to_string(),
+        );
+    };
+    let text = crate::config::config_to_toml(cfg)?;
+    crate::config::write_config_atomically(path, &text)
+}
+
+/// Applies a raw `mergen.toml` update.
+async fn apply_raw_update(state: &WebState, raw: &str) -> Result<(), String> {
+    let mut cfg = crate::config::parse_config_toml(raw)
+        .map_err(|e| format!("invalid TOML: {}", e.message))?;
+
+    let Some(path) = state.config_path.as_ref() else {
+        return Err(
+            "no configuration file was found for this session; set `MERGEN_CONFIG` or create a `mergen.toml`"
+                .to_string(),
+        );
+    };
+
+    // The editor shows the key masked, so a masked value keeps the stored key
+    // instead of overwriting it with the mask.
+    let previous = state.resolved().await.cfg;
+    restore_masked_key(&mut cfg, &previous);
+
+    let text = crate::config::config_to_toml(&cfg)?;
+    crate::config::write_config_atomically(path, &text)?;
+
+    // A raw edit may also carry a key: it is applied to the session but never
+    // echoed back to the browser.
+    let api_key = cfg.api_key.clone();
+    apply_config_to_session(state, cfg, api_key).await
+}
+
+/// Handles `POST /api/config`.
+async fn handle_config_update(state: &WebState, payload: &Value) -> Result<ConfigUpdate, String> {
+    // The raw form wins when it carries TOML text.
+    if let Some(raw) = payload.get("raw_config").and_then(Value::as_str) {
+        if !raw.trim().is_empty() {
+            apply_raw_update(state, raw).await?;
+            return Ok(ConfigUpdate::Raw);
+        }
+    }
+
+    apply_structured_update(state, payload).await?;
+    Ok(ConfigUpdate::Structured)
 }
 
 /// Handles a slash command locally and returns the rendered text.
@@ -401,12 +849,13 @@ async fn handle_slash_command(state: &WebState, input: &str) -> Option<String> {
                 .unwrap_or_else(|e| format!("[checkpoints error] {e}")),
         ),
         "/reset" => {
+            let resolved = state.resolved().await;
             let fresh = crate::build_fixed_system_prompt(
-                &state.resolved.soul_path,
-                &state.resolved.memory_path,
-                &state.resolved.skills_dir,
+                &resolved.soul_path,
+                &resolved.memory_path,
+                &resolved.skills_dir,
                 &state.base_cwd,
-                state.resolved.home_dir.as_deref(),
+                resolved.home_dir.as_deref(),
             );
             let mut messages = state.messages.lock().await;
             messages.clear();
@@ -476,8 +925,29 @@ async fn handle_connection(state: &Arc<WebState>, stream: &mut TcpStream) -> Res
         ("GET", "/api/status") => write_json(stream, 200, &status_payload(state).await).await,
         ("GET", "/api/skills") => write_json(stream, 200, &skills_payload(state).await).await,
         ("GET", "/api/worktrees") => write_json(stream, 200, &worktrees_payload(state)).await,
-        ("GET", _) | ("HEAD", _) => {
-            write_json(stream, 404, &json!({ "error": "not found" })).await
+        ("GET", "/api/config") => write_json(stream, 200, &config_payload(state).await).await,
+        ("GET", _) | ("HEAD", _) => write_json(stream, 404, &json!({ "error": "not found" })).await,
+        ("POST", "/api/config") => {
+            let payload: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
+            match handle_config_update(state, &payload).await {
+                Ok(mode) => {
+                    let mut body = config_payload(state).await;
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.insert(
+                            "applied".to_string(),
+                            json!(match mode {
+                                ConfigUpdate::Structured => "structured",
+                                ConfigUpdate::Raw => "raw",
+                            }),
+                        );
+                    }
+                    write_json(stream, 200, &body).await
+                }
+                Err(err) => {
+                    // A malformed TOML or a rejected value is a client error.
+                    write_json(stream, 400, &json!({ "error": err })).await
+                }
+            }
         }
         ("POST", "/api/settings") => {
             let payload: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
@@ -501,7 +971,12 @@ async fn handle_connection(state: &Arc<WebState>, stream: &mut TcpStream) -> Res
                 .unwrap_or_default()
                 .to_string();
             if prompt.trim().is_empty() {
-                write_json(stream, 400, &json!({ "error": "`message` must not be empty" })).await
+                write_json(
+                    stream,
+                    400,
+                    &json!({ "error": "`message` must not be empty" }),
+                )
+                .await
             } else {
                 stream_chat_turn(state, stream, prompt).await
             }
@@ -551,28 +1026,33 @@ async fn stream_chat_turn(
         let mut messages = turn_state.messages.lock().await;
         let mut cwd = turn_state.base_cwd.clone();
         let planning_dir = turn_state.base_cwd.join(crate::DEFAULT_PLANNING_DIR);
+        // The backends are read through locks so a settings save can swap
+        // them while the service keeps running.
+        let resolved = turn_state.resolved().await;
+        let client = Arc::clone(&*turn_state.client.read().await);
+        let delegate = Arc::clone(&*turn_state.delegate.read().await);
         let mut tool_ctx = crate::tools::ToolContext {
             memory: &turn_state.memory,
-            skills_dir: &turn_state.resolved.skills_dir,
+            skills_dir: &resolved.skills_dir,
             planning_dir: &planning_dir,
             cwd: &mut cwd,
-            max_output_lines: turn_state.resolved.cfg.max_output_lines.max(1),
-            max_output_chars: turn_state.resolved.cfg.max_output_chars.max(256),
+            max_output_lines: resolved.cfg.max_output_lines.max(1),
+            max_output_chars: resolved.cfg.max_output_chars.max(256),
             workspace_root: &turn_state.base_cwd,
-            home_dir: turn_state.resolved.home_dir.as_deref(),
+            home_dir: resolved.home_dir.as_deref(),
             full_tool_schema: Some(&turn_state.tools_schema),
-            delegate_backend: Some(&turn_state.delegate),
+            delegate_backend: Some(&delegate),
             delegate_usage: None,
         };
         let opts = TurnOptions {
             tools_schema: &turn_state.tools_schema,
             user_input: &turn_input,
-            max_iterations: turn_state.resolved.cfg.max_tool_iterations,
+            max_iterations: resolved.cfg.max_tool_iterations,
             session_id: Some(&turn_state.session_id),
         };
         let mut observer = WebObserver { tx };
         crate::run_turn_core(
-            turn_state.client.as_ref(),
+            client.as_ref(),
             &mut messages,
             &mut tool_ctx,
             &opts,
@@ -590,6 +1070,8 @@ async fn stream_chat_turn(
             event = rx.recv() => {
                 match event {
                     Some((name, data)) => sse.send(&name, &data).await?,
+                    // The observer was dropped, which means the turn ended.
+                    // The result is collected below.
                     None => break,
                 }
             }
@@ -605,7 +1087,16 @@ async fn stream_chat_turn(
         sse.send(&name, &data).await?;
     }
 
-    match turn_result.unwrap_or_else(|| Err("turn did not complete".to_string())) {
+    // The channel closed before the task was joined: collect the real result
+    // instead of reporting a generic failure.
+    if turn_result.is_none() {
+        turn_result = Some(match turn.await {
+            Ok(result) => result,
+            Err(e) => Err(format!("turn task failed: {e}")),
+        });
+    }
+
+    match turn_result.unwrap_or_else(|| Err("the turn ended without a result".to_string())) {
         Ok(turn) => {
             {
                 let mut telemetry = state.telemetry.lock().await;
@@ -619,12 +1110,45 @@ async fn stream_chat_turn(
             .await?;
         }
         Err(err) => {
-            sse.send("error", &json!(err)).await?;
+            sse.send("error", &json!(describe_turn_error(&err))).await?;
             sse.send("done", &json!({ "status": "error" })).await?;
         }
     }
 
     Ok(())
+}
+
+/// Turns a raw turn failure into a message the user can act on.
+///
+/// The underlying reason (a missing key, a 401, a rate limit, a connection
+/// failure) is preserved; only the noise around it is trimmed.
+fn describe_turn_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "the turn failed without an error message".to_string();
+    }
+
+    // Collapse the whitespace of a multi-line provider response.
+    let mut message = String::with_capacity(trimmed.len());
+    for (index, line) in trimmed.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if index > 0 {
+            message.push(' ');
+        }
+        message.push_str(line);
+    }
+    if message.is_empty() {
+        message.push_str(trimmed);
+    }
+
+    if message.chars().count() > 600 {
+        let head: String = message.chars().take(600).collect();
+        return format!("{head}… (truncated)");
+    }
+    message
 }
 
 /// A Server-Sent Event writer.
@@ -729,6 +1253,26 @@ mod tests {
         }
     }
 
+    /// A backend that always fails with the given message.
+    ///
+    /// It mimics the real client when no API key is configured or when the
+    /// provider answers with an error status.
+    struct FailingBackend {
+        message: String,
+    }
+
+    impl ChatBackend for FailingBackend {
+        fn chat<'a>(
+            &'a self,
+            _messages: &'a [ChatMessage],
+            _tools_schema: &'a Value,
+            _session_id: Option<&'a str>,
+        ) -> ChatFuture<'a> {
+            let message = self.message.clone();
+            Box::pin(async move { Err(message) })
+        }
+    }
+
     fn text_message(text: &str) -> ChatMessage {
         ChatMessage {
             role: "assistant".to_string(),
@@ -753,6 +1297,7 @@ mod tests {
         Config {
             api_url: "http://127.0.0.1:1/v1/chat/completions".to_string(),
             api_key_env: "MERGEN_TEST_KEY".to_string(),
+            api_key: None,
             model: "test/model".to_string(),
             subagent_model: None,
             max_output_lines: 40,
@@ -770,7 +1315,25 @@ mod tests {
         backend: Arc<dyn ChatBackend + Send + Sync>,
         token: Option<&str>,
     ) -> Arc<WebState> {
-        let cfg = test_config(root);
+        test_state_with_config(root, backend, token, None).await
+    }
+
+    /// Builds a state that is backed by a configuration file.
+    async fn test_state_with_config(
+        root: &Path,
+        backend: Arc<dyn ChatBackend + Send + Sync>,
+        token: Option<&str>,
+        config_path: Option<PathBuf>,
+    ) -> Arc<WebState> {
+        // When a configuration file is given, the session uses it, exactly like
+        // the real harness does.
+        let cfg = match config_path.as_ref() {
+            Some(path) => {
+                let raw = std::fs::read_to_string(path).unwrap();
+                crate::config::parse_config_toml(&raw).unwrap()
+            }
+            None => test_config(root),
+        };
         let resolved = crate::config::ResolvedConfig {
             skills_dir: cfg.skills_dir.clone().into(),
             soul_path: cfg.soul_path.clone().into(),
@@ -780,11 +1343,12 @@ mod tests {
             cfg,
         };
         let memory = Arc::new(MemoryStore::open(&resolved.db_path).unwrap());
+        let model = resolved.cfg.model.clone();
         Arc::new(WebState {
-            resolved,
+            resolved: tokio::sync::RwLock::new(resolved),
             memory,
-            client: Arc::clone(&backend),
-            delegate: Arc::clone(&backend),
+            client: tokio::sync::RwLock::new(Arc::clone(&backend)),
+            delegate: tokio::sync::RwLock::new(Arc::clone(&backend)),
             tools_schema: crate::tools::tool_definitions(),
             base_cwd: root.to_path_buf(),
             session_id: "test-session".to_string(),
@@ -797,7 +1361,8 @@ mod tests {
                 port: 0,
                 token: token.map(str::to_string),
             }),
-            models: tokio::sync::Mutex::new(("test/model".to_string(), None)),
+            models: tokio::sync::Mutex::new((model, None)),
+            config_path,
         })
     }
 
@@ -871,13 +1436,17 @@ mod tests {
         if std::env::var(TOKEN_ENV).is_ok() {
             return;
         }
-        let err = build_web_config("0.0.0.0", 8080).expect_err("0.0.0.0 without a token is refused");
+        let err =
+            build_web_config("0.0.0.0", 8080).expect_err("0.0.0.0 without a token is refused");
         let message = err.to_string();
         assert!(
             message.contains(TOKEN_ENV),
             "error must name the env var: {message}"
         );
-        assert!(message.contains("0.0.0.0"), "error must name the host: {message}");
+        assert!(
+            message.contains("0.0.0.0"),
+            "error must name the host: {message}"
+        );
     }
 
     #[test]
@@ -999,7 +1568,10 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200"));
         assert!(response.contains("test/model"), "body: {response}");
         assert!(response.contains("\"telemetry\""), "body: {response}");
-        assert!(response.contains("\"cache_hit_ratio_pct\""), "body: {response}");
+        assert!(
+            response.contains("\"cache_hit_ratio_pct\""),
+            "body: {response}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1032,7 +1604,10 @@ mod tests {
         assert!(response.contains("MERGEN"), "body: {response}");
         // The UI must not pull in a frontend framework.
         assert!(!response.contains("react"), "body must not reference react");
-        assert!(!response.contains("tailwind"), "body must not reference tailwind");
+        assert!(
+            !response.contains("tailwind"),
+            "body must not reference tailwind"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1178,5 +1753,350 @@ mod tests {
         assert!(response.contains("\"worktrees\""), "body: {response}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Writes a `mergen.toml` that the settings tests can edit.
+    fn write_test_config(root: &Path) -> PathBuf {
+        let path = root.join("mergen.toml");
+        let contents = "api_url = \"https://openrouter.ai/api/v1\"\n\
+             api_key_env = \"MERGEN_TEST_KEY\"\n\
+             model = \"test/model\"\n\
+             max_output_lines = 40\n\
+             max_output_chars = 4000\n\
+             max_tool_iterations = 20\n\
+             db_path = \"mergen.db\"\n\
+             skills_dir = \"skills\"\n\
+             soul_path = \"SOUL.md\"\n\
+             memory_path = \"MEMORY.md\"\n";
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn config_endpoint_never_leaks_the_api_key() {
+        let root = unique_dir("config-mask");
+        let path = write_test_config(&root);
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state_with_config(&root, backend, None, Some(path)).await;
+
+        // The key comes from the environment, exactly like a real deployment.
+        let previous = std::env::var("MERGEN_TEST_KEY").ok();
+        std::env::set_var("MERGEN_TEST_KEY", "sk-secret-a1b2");
+        let addr = start_server(Arc::clone(&state)).await;
+        let response = raw_request(&addr, &get_request("/api/config", None)).await;
+        match previous {
+            Some(value) => std::env::set_var("MERGEN_TEST_KEY", value),
+            None => std::env::remove_var("MERGEN_TEST_KEY"),
+        }
+
+        assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+        assert!(
+            !body.contains("sk-secret-a1b2"),
+            "the clear text key leaked: {body}"
+        );
+        assert!(body.contains("\"api_key_set\":true"), "body: {body}");
+        assert!(body.contains("\"api_key_source\":\"env\""), "body: {body}");
+        assert!(
+            body.contains("***a1b2"),
+            "the hint must keep 4 chars: {body}"
+        );
+        assert!(body.contains("\"config_path\""), "body: {body}");
+        assert!(body.contains("\"raw_config\""), "body: {body}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn config_endpoint_masks_a_key_stored_in_the_file() {
+        let root = unique_dir("config-mask-file");
+        let path = write_test_config(&root);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{contents}api_key = \"sk-file-9xyz9\"\n")).unwrap();
+
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state_with_config(&root, backend, None, Some(path)).await;
+        let addr = start_server(state).await;
+        let response = raw_request(&addr, &get_request("/api/config", None)).await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+        assert!(
+            !body.contains("sk-file-9xyz9"),
+            "the clear text key leaked: {body}"
+        );
+        assert!(
+            body.contains("\"api_key_source\":\"config\""),
+            "body: {body}"
+        );
+        // Only the last four characters of the key survive.
+        assert!(body.contains("***xyz9"), "body: {body}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn config_endpoint_updates_provider_model_and_api_key() {
+        let root = unique_dir("config-update");
+        let path = write_test_config(&root);
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state_with_config(&root, backend, None, Some(path.clone())).await;
+        let addr = start_server(Arc::clone(&state)).await;
+
+        let body = json!({
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "subagent_model": "gpt-4o",
+            "api_key": "sk-updated-c3d4"
+        })
+        .to_string();
+        let response = raw_request(&addr, &post_request("/api/config", &body, None)).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+        let payload = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+        assert!(
+            !payload.contains("sk-updated-c3d4"),
+            "the key leaked: {payload}"
+        );
+        assert!(payload.contains("gpt-4o-mini"), "payload: {payload}");
+
+        // The file was updated on disk.
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("gpt-4o-mini"), "saved: {saved}");
+        assert!(saved.contains("api.openai.com"), "saved: {saved}");
+        assert!(saved.contains("sk-updated-c3d4"), "saved: {saved}");
+
+        // The running session followed the change without a restart.
+        let (model, sub) = state.models().await;
+        assert_eq!(model, "gpt-4o-mini");
+        assert_eq!(sub.as_deref(), Some("gpt-4o"));
+        let resolved = state.resolved().await;
+        assert_eq!(resolved.cfg.api_url, "https://api.openai.com/v1");
+        assert_eq!(
+            resolved.cfg.api_key.as_deref(),
+            Some("sk-updated-c3d4"),
+            "the session must use the new key"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn config_endpoint_keeps_the_key_when_the_field_is_empty() {
+        let root = unique_dir("config-keep-key");
+        let path = write_test_config(&root);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{contents}api_key = \"sk-keep-7777\"\n")).unwrap();
+
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state_with_config(&root, backend, None, Some(path.clone())).await;
+        let addr = start_server(state).await;
+
+        let body = json!({ "model": "other/model", "api_key": "" }).to_string();
+        let response = raw_request(&addr, &post_request("/api/config", &body, None)).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("sk-keep-7777"),
+            "the key was dropped: {saved}"
+        );
+        assert!(saved.contains("other/model"), "saved: {saved}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn config_endpoint_rejects_invalid_toml_with_400() {
+        let root = unique_dir("config-invalid");
+        let path = write_test_config(&root);
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state_with_config(&root, backend, None, Some(path.clone())).await;
+        let addr = start_server(state).await;
+
+        let before = std::fs::read_to_string(&path).unwrap();
+        let body =
+            json!({ "raw_config": "api_url = \"https://example.com\"\nmodel = \n" }).to_string();
+        let response = raw_request(&addr, &post_request("/api/config", &body, None)).await;
+
+        assert!(
+            response.starts_with("HTTP/1.1 400"),
+            "invalid TOML must be rejected: {response}"
+        );
+        assert!(response.contains("invalid TOML"), "got: {response}");
+
+        // The file was not touched.
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(before, after, "a rejected update must not change the file");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn config_endpoint_accepts_a_raw_toml_update() {
+        let root = unique_dir("config-raw");
+        let path = write_test_config(&root);
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state_with_config(&root, backend, None, Some(path.clone())).await;
+        let addr = start_server(Arc::clone(&state)).await;
+
+        let raw = "api_url = \"https://api.deepseek.com/v1\"\n\
+             model = \"deepseek-chat\"\n\
+             db_path = \"mergen.db\"\n\
+             skills_dir = \"skills\"\n\
+             soul_path = \"SOUL.md\"\n\
+             memory_path = \"MEMORY.md\"\n";
+        let body = json!({ "raw_config": raw }).to_string();
+        let response = raw_request(&addr, &post_request("/api/config", &body, None)).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("deepseek-chat"), "saved: {saved}");
+        assert!(saved.contains("api.deepseek.com"), "saved: {saved}");
+
+        let resolved = state.resolved().await;
+        assert_eq!(resolved.cfg.model, "deepseek-chat");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn config_endpoint_writes_the_file_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = unique_dir("config-perms");
+        let path = write_test_config(&root);
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state_with_config(&root, backend, None, Some(path.clone())).await;
+        let addr = start_server(state).await;
+
+        let body = json!({ "model": "new/model", "api_key": "sk-secret-1234" }).to_string();
+        let response = raw_request(&addr, &post_request("/api/config", &body, None)).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the config file must not be world readable");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn config_endpoint_requires_the_bearer_token() {
+        let root = unique_dir("config-auth");
+        let path = write_test_config(&root);
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state_with_config(&root, backend, Some("secret-token"), Some(path)).await;
+        let addr = start_server(state).await;
+
+        let response = raw_request(&addr, &get_request("/api/config", None)).await;
+        assert!(
+            response.starts_with("HTTP/1.1 401"),
+            "the config endpoint must be protected: {response}"
+        );
+
+        let response = raw_request(&addr, &get_request("/api/config", Some("wrong"))).await;
+        assert!(
+            response.starts_with("HTTP/1.1 401"),
+            "a wrong token must be rejected: {response}"
+        );
+
+        let response = raw_request(&addr, &get_request("/api/config", Some("secret-token"))).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "the right token must be accepted: {response}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn chat_endpoint_reports_a_missing_api_key_over_sse() {
+        let root = unique_dir("chat-missing-key");
+        let path = write_test_config(&root);
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state_with_config(&root, backend, None, Some(path)).await;
+
+        // The backend used by the session must report the missing key, which
+        // is what the real client does when no key is configured.
+        let failing = Arc::new(FailingBackend {
+            message: "environment variable `MERGEN_TEST_KEY` (configured in `api_key_env`) is not set or empty".to_string(),
+        });
+        {
+            let mut slot = state.client.write().await;
+            *slot = failing;
+        }
+        {
+            let mut slot = state.delegate.write().await;
+            *slot = Arc::clone(&*state.client.read().await);
+        }
+
+        let addr = start_server(state).await;
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", "{\"message\":\"hello\"}", None),
+        )
+        .await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+        assert!(response.contains("event: error"), "got: {response}");
+        assert!(
+            response.contains("MERGEN_TEST_KEY"),
+            "the real reason must be reported: {response}"
+        );
+        assert!(
+            !response.contains("turn did not complete"),
+            "the generic message must be gone: {response}"
+        );
+        assert!(response.contains("event: done"), "got: {response}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn chat_endpoint_reports_an_http_error_over_sse() {
+        let root = unique_dir("chat-http-error");
+        let backend = Arc::new(FailingBackend {
+            message: "LLM API error (429 Too Many Requests): rate limit exceeded".to_string(),
+        });
+        let state = test_state(&root, backend, None).await;
+        let addr = start_server(state).await;
+
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", "{\"message\":\"hello\"}", None),
+        )
+        .await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+        assert!(response.contains("event: error"), "got: {response}");
+        assert!(response.contains("429"), "got: {response}");
+        assert!(response.contains("rate limit exceeded"), "got: {response}");
+        assert!(
+            !response.contains("turn did not complete"),
+            "the generic message must be gone: {response}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn turn_errors_are_cleaned_up_but_keep_the_reason() {
+        assert_eq!(
+            describe_turn_error("  LLM API error (401 Unauthorized): bad key  "),
+            "LLM API error (401 Unauthorized): bad key"
+        );
+        assert_eq!(
+            describe_turn_error("line one\n\nline two"),
+            "line one line two"
+        );
+        assert_eq!(
+            describe_turn_error("   "),
+            "the turn failed without an error message"
+        );
+
+        let long = "x".repeat(900);
+        let cleaned = describe_turn_error(&long);
+        assert!(cleaned.len() < 700, "the message must be truncated");
+        assert!(cleaned.contains("truncated"), "the message: {cleaned}");
     }
 }

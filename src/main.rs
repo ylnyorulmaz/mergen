@@ -5,9 +5,9 @@ mod memory;
 mod playbooks;
 mod skills;
 mod tools;
-mod worktree;
 #[cfg(feature = "web")]
 mod web;
+mod worktree;
 
 pub(crate) use config::{Config, ResolvedConfig};
 use memory::{Checkpoint, MemoryStore};
@@ -1253,16 +1253,17 @@ async fn run_web_mode(host: &str, port: u16) -> Result<(), String> {
             resolved.cfg.model.clone(),
             resolved.cfg.subagent_model.clone(),
         )),
-        resolved,
+        resolved: tokio::sync::RwLock::new(resolved),
         memory: memory_store,
-        client,
-        delegate,
+        client: tokio::sync::RwLock::new(client),
+        delegate: tokio::sync::RwLock::new(delegate),
         tools_schema,
         base_cwd,
         session_id,
         telemetry: tokio::sync::Mutex::new(SessionTelemetry::default()),
         messages: tokio::sync::Mutex::new(vec![system_chat_message(system_prompt)]),
         config: tokio::sync::Mutex::new(web_config),
+        config_path: config::discover_config_path(),
     });
 
     web::serve(state).await
@@ -2047,6 +2048,7 @@ mod tests {
         let cfg = Config {
             api_url: url.clone(),
             api_key_env: "MERGEN_TEST_KEY".to_string(),
+            api_key: None,
             model: "deepseek/deepseek-chat".to_string(),
             subagent_model: None,
             max_output_lines: 40,

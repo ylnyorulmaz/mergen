@@ -135,6 +135,60 @@ input.txt:focus, select.txt:focus { border-color: var(--accent); }
 #side .save { margin-top: 10px; width: 100%; }
 .note { color: var(--dim); font-size: 11px; margin-top: 6px; }
 .saved { color: var(--accent-2); font-size: 11px; margin-top: 6px; }
+
+/* ---------- settings modal ---------- */
+#settings {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, .72); z-index: 90;
+  display: none; align-items: center; justify-content: center; padding: 24px;
+}
+#settings.on { display: flex; }
+.settings-box {
+  width: 100%; max-width: 720px; max-height: 88vh; display: flex; flex-direction: column;
+  border: 1px solid var(--line); background: var(--panel);
+}
+.settings-head {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 14px; border-bottom: 1px solid var(--line);
+}
+.settings-head h1 { font-size: 13px; letter-spacing: .14em; text-transform: uppercase; color: var(--accent); flex: 1; }
+.settings-head button { padding: 4px 10px; }
+.settings-tabs { display: flex; gap: 0; border-bottom: 1px solid var(--line); }
+.settings-tabs button {
+  border: none; border-right: 1px solid var(--line); border-bottom: none;
+  background: var(--bg); color: var(--dim); padding: 8px 16px;
+}
+.settings-tabs button.on { color: var(--accent); background: var(--panel-2); }
+.settings-body { padding: 14px; overflow-y: auto; }
+.settings-pane { display: none; }
+.settings-pane.on { display: block; }
+.settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
+@media (max-width: 640px) { .settings-grid { grid-template-columns: 1fr; } }
+.key-row { display: flex; gap: 8px; align-items: center; }
+.key-row input { flex: 1; }
+.key-badge {
+  border: 1px solid var(--line); padding: 2px 7px; font-size: 11px;
+  text-transform: uppercase; letter-spacing: .06em; white-space: nowrap;
+}
+.key-badge.set { color: var(--accent-2); border-color: var(--accent-2); }
+.key-badge.unset { color: var(--dim); }
+.settings-foot {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 14px; border-top: 1px solid var(--line); background: var(--panel-2);
+}
+.settings-foot .spacer { flex: 1; }
+.settings-err {
+  color: var(--err); font-size: 11px; white-space: pre-wrap; word-break: break-word;
+  border: 1px solid var(--err); padding: 8px; margin-top: 10px; display: none;
+}
+.settings-err.on { display: block; }
+.settings-ok { color: var(--accent-2); font-size: 11px; }
+textarea.toml {
+  width: 100%; min-height: 320px; resize: vertical;
+  background: var(--bg); border: 1px solid var(--line); color: var(--fg);
+  padding: 8px 10px; outline: none; white-space: pre; tab-size: 2;
+}
+textarea.toml:focus { border-color: var(--accent); }
+.settings-path { color: var(--dim); font-size: 11px; margin-bottom: 10px; word-break: break-all; }
 </style>
 </head>
 <body>
@@ -160,6 +214,7 @@ input.txt:focus, select.txt:focus { border-color: var(--accent); }
     <span class="meta" id="modelBadge">model: -</span>
     <span class="meta" id="cwdBadge"></span>
     <span class="spacer"></span>
+    <button id="openSettings" title="provider, model and API key">settings</button>
     <span class="badge live" id="connBadge">connected</span>
   </header>
 
@@ -210,6 +265,61 @@ input.txt:focus, select.txt:focus { border-color: var(--accent); }
       <pre class="listing" id="wtBox">loading...</pre>
     </section>
   </aside>
+</div>
+
+<div id="settings">
+  <div class="settings-box">
+    <div class="settings-head">
+      <h1>Settings</h1>
+      <button id="closeSettings">close</button>
+    </div>
+
+    <div class="settings-tabs">
+      <button id="tabGeneral" class="on">general</button>
+      <button id="tabRaw">raw mergen.toml</button>
+    </div>
+
+    <div class="settings-body">
+      <div class="settings-pane on" id="paneGeneral">
+        <div class="settings-grid">
+          <div>
+            <label class="fld" for="cfgProvider">provider</label>
+            <select id="cfgProvider" class="txt"></select>
+            <label class="fld" for="cfgBaseUrl">base url</label>
+            <input id="cfgBaseUrl" class="txt" placeholder="https://openrouter.ai/api/v1">
+          </div>
+          <div>
+            <label class="fld" for="cfgModel">model</label>
+            <input id="cfgModel" class="txt" placeholder="e.g. deepseek/deepseek-chat">
+            <label class="fld" for="cfgSubModel">subagent model (optional)</label>
+            <input id="cfgSubModel" class="txt" placeholder="e.g. anthropic/claude-haiku">
+          </div>
+        </div>
+
+        <label class="fld" for="cfgApiKey">api key</label>
+        <div class="key-row">
+          <input id="cfgApiKey" class="txt" type="password" placeholder="leave empty to keep the current key" autocomplete="off">
+          <span class="key-badge unset" id="cfgKeyBadge">NOT SET</span>
+        </div>
+        <div class="note" id="cfgKeySource"></div>
+
+        <div class="settings-err" id="cfgErr"></div>
+      </div>
+
+      <div class="settings-pane" id="paneRaw">
+        <div class="settings-path" id="cfgPath">-</div>
+        <textarea id="cfgRaw" class="toml" spellcheck="false"></textarea>
+        <div class="settings-err" id="rawErr"></div>
+      </div>
+    </div>
+
+    <div class="settings-foot">
+      <span class="settings-ok" id="cfgOk"></span>
+      <span class="spacer"></span>
+      <button id="cfgReload">reload</button>
+      <button id="cfgSave">save</button>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -437,7 +547,7 @@ async function send(text) {
         break;
       case "error":
         clearStatus();
-        addSystem(typeof obj === "string" ? obj : (obj.raw || "error"), true);
+        addSystem("request failed: " + (typeof obj === "string" ? obj : (obj.raw || "unknown error")), true);
         break;
       case "done":
         clearStatus();
@@ -468,6 +578,158 @@ async function send(text) {
   refreshStatus();
   refreshSkills();
 }
+
+/* ---------- settings ---------- */
+let cfgCache = null;
+
+function showSettingsError(id, message) {
+  const box = $(id);
+  box.textContent = message || "";
+  box.classList.toggle("on", !!message);
+}
+
+function setSettingsOk(message) {
+  $("cfgOk").textContent = message || "";
+}
+
+function renderKeyBadge(cfg) {
+  const badge = $("cfgKeyBadge");
+  if (cfg && cfg.api_key_set) {
+    badge.textContent = "SET (" + (cfg.api_key_hint || "***") + ")";
+    badge.className = "key-badge set";
+  } else {
+    badge.textContent = "NOT SET";
+    badge.className = "key-badge unset";
+  }
+  const source = cfg && cfg.api_key_source ? cfg.api_key_source : "none";
+  const where = source === "env"
+    ? "read from the environment"
+    : source === "config"
+      ? "stored in the configuration file"
+      : "no API key configured";
+  $("cfgKeySource").textContent = "source: " + where + ". The key is never sent back to the browser.";
+}
+
+function fillProviders(cfg) {
+  const select = $("cfgProvider");
+  const presets = (cfg && cfg.providers) || [];
+  select.innerHTML = "";
+  for (const p of presets) {
+    const option = document.createElement("option");
+    option.value = p.id;
+    option.textContent = p.label + (p.base_url ? "" : " (enter a URL)");
+    select.appendChild(option);
+  }
+  if (cfg && cfg.provider) select.value = cfg.provider;
+}
+
+function applyConfigToForm(cfg) {
+  cfgCache = cfg;
+  fillProviders(cfg);
+  $("cfgBaseUrl").value = (cfg && cfg.base_url) || "";
+  $("cfgModel").value = (cfg && cfg.model) || "";
+  $("cfgSubModel").value = (cfg && cfg.subagent_model) || "";
+  $("cfgApiKey").value = "";
+  renderKeyBadge(cfg);
+  $("cfgPath").textContent = (cfg && cfg.config_path) ? cfg.config_path : "no configuration file found";
+  $("cfgRaw").value = (cfg && cfg.raw_config) || "";
+}
+
+async function loadConfig() {
+  try {
+    const cfg = await api("/api/config");
+    applyConfigToForm(cfg);
+    showSettingsError("cfgErr", "");
+    showSettingsError("rawErr", "");
+    setSettingsOk("");
+    return cfg;
+  } catch (e) {
+    showSettingsError("cfgErr", String(e.message));
+    return null;
+  }
+}
+
+async function openSettings() {
+  $("settings").classList.add("on");
+  await loadConfig();
+}
+
+function closeSettings() {
+  $("settings").classList.remove("on");
+  setSettingsOk("");
+  showSettingsError("cfgErr", "");
+  showSettingsError("rawErr", "");
+}
+
+function switchTab(name) {
+  const general = name === "general";
+  $("tabGeneral").classList.toggle("on", general);
+  $("tabRaw").classList.toggle("on", !general);
+  $("paneGeneral").classList.toggle("on", general);
+  $("paneRaw").classList.toggle("on", !general);
+}
+
+async function saveConfig() {
+  const raw = $("cfgRaw").value;
+  const isRaw = !generalTabActive() && raw.trim().length > 0;
+
+  let payload;
+  if (isRaw) {
+    payload = { raw_config: raw };
+  } else {
+    payload = {
+      provider: $("cfgProvider").value,
+      base_url: $("cfgBaseUrl").value.trim(),
+      model: $("cfgModel").value.trim(),
+      subagent_model: $("cfgSubModel").value.trim()
+    };
+    const key = $("cfgApiKey").value.trim();
+    if (key) payload.api_key = key;
+  }
+
+  showSettingsError("cfgErr", "");
+  showSettingsError("rawErr", "");
+  setSettingsOk("");
+
+  try {
+    const updated = await api("/api/config", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify(payload)
+    });
+    applyConfigToForm(updated);
+    setSettingsOk("saved");
+    // The top bar and the session panel follow the new configuration at once.
+    await refreshStatus();
+  } catch (e) {
+    const message = String(e.message);
+    if (isRaw) showSettingsError("rawErr", message);
+    else showSettingsError("cfgErr", message);
+  }
+}
+
+function generalTabActive() {
+  return $("tabGeneral").classList.contains("on");
+}
+
+$("openSettings").addEventListener("click", openSettings);
+$("closeSettings").addEventListener("click", closeSettings);
+$("tabGeneral").addEventListener("click", () => switchTab("general"));
+$("tabRaw").addEventListener("click", () => switchTab("raw"));
+$("cfgReload").addEventListener("click", loadConfig);
+$("cfgSave").addEventListener("click", saveConfig);
+
+$("cfgProvider").addEventListener("change", () => {
+  const cfg = cfgCache;
+  if (!cfg) return;
+  const selected = $("cfgProvider").value;
+  const preset = (cfg.providers || []).find(p => p.id === selected);
+  if (preset && preset.base_url) $("cfgBaseUrl").value = preset.base_url;
+});
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && $("settings").classList.contains("on")) closeSettings();
+});
 
 /* ---------- wiring ---------- */
 $("send").addEventListener("click", () => {

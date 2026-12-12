@@ -130,8 +130,11 @@ impl MemoryStore {
                 .map_err(|e| format!("failed to migrate checkpoints.worktree_path: {e}"))?;
         }
         if !cols.iter().any(|c| c == "worktree_branch") {
-            conn.execute("ALTER TABLE checkpoints ADD COLUMN worktree_branch TEXT", [])
-                .map_err(|e| format!("failed to migrate checkpoints.worktree_branch: {e}"))?;
+            conn.execute(
+                "ALTER TABLE checkpoints ADD COLUMN worktree_branch TEXT",
+                [],
+            )
+            .map_err(|e| format!("failed to migrate checkpoints.worktree_branch: {e}"))?;
         }
 
         Ok(())

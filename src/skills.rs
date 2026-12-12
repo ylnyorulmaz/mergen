@@ -25,7 +25,9 @@ pub fn sanitize_skill_name(raw: &str) -> Result<String, String> {
         return Err("skill name must be at most 64 characters".to_string());
     }
     if base.contains("..") || base.contains('/') || base.contains('\\') {
-        return Err("skill name must not contain path separators or traversal sequences".to_string());
+        return Err(
+            "skill name must not contain path separators or traversal sequences".to_string(),
+        );
     }
 
     let mut chars = base.chars();
@@ -65,8 +67,12 @@ fn list_skills(skills_dir: &Path) -> Result<Vec<SkillSummary>, String> {
         return Ok(Vec::new());
     }
 
-    let read_dir = fs::read_dir(skills_dir)
-        .map_err(|e| format!("failed to read skills directory {}: {e}", skills_dir.display()))?;
+    let read_dir = fs::read_dir(skills_dir).map_err(|e| {
+        format!(
+            "failed to read skills directory {}: {e}",
+            skills_dir.display()
+        )
+    })?;
 
     let mut files: Vec<(String, String, PathBuf)> = Vec::new();
     for entry in read_dir {
@@ -170,7 +176,10 @@ pub fn save_skill(
     let final_script = format!("#!/usr/bin/env bash\n# {clean_desc}\n{body}\n");
 
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = skills_dir.join(format!(".staging_{clean_name}_{}_{seq}.sh", std::process::id()));
+    let tmp_path = skills_dir.join(format!(
+        ".staging_{clean_name}_{}_{seq}.sh",
+        std::process::id()
+    ));
     let target_path = skills_dir.join(format!("{clean_name}.sh"));
 
     fs::write(&tmp_path, &final_script)
@@ -182,7 +191,9 @@ pub fn save_skill(
         Ok(output) => {
             let _ = fs::remove_file(&tmp_path);
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(format!("skill rejected by `bash -n` syntax check: {stderr}"));
+            return Err(format!(
+                "skill rejected by `bash -n` syntax check: {stderr}"
+            ));
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp_path);
@@ -216,8 +227,7 @@ pub fn read_skill(skills_dir: &Path, name: &str) -> Result<String, String> {
             path.display()
         ));
     }
-    fs::read_to_string(&path)
-        .map_err(|e| format!("failed to read skill {}: {e}", path.display()))
+    fs::read_to_string(&path).map_err(|e| format!("failed to read skill {}: {e}", path.display()))
 }
 
 fn normalize_skill_body(script: &str, description: &str) -> String {
@@ -280,7 +290,10 @@ mod tests {
         assert!(sanitize_skill_name(".hidden").is_err());
         assert!(sanitize_skill_name("-flag").is_err());
         assert!(sanitize_skill_name("").is_err());
-        assert_eq!(sanitize_skill_name("git_summary.sh").unwrap(), "git_summary");
+        assert_eq!(
+            sanitize_skill_name("git_summary.sh").unwrap(),
+            "git_summary"
+        );
         assert_eq!(sanitize_skill_name("deploy-check").unwrap(), "deploy-check");
     }
 
@@ -303,7 +316,9 @@ mod tests {
         );
 
         let body = read_skill(&dir, "git-brief").expect("read");
-        assert!(body.starts_with("#!/usr/bin/env bash\n# Print branch, status, and last 5 commits\n"));
+        assert!(
+            body.starts_with("#!/usr/bin/env bash\n# Print branch, status, and last 5 commits\n")
+        );
 
         let mut counts = HashMap::new();
         counts.insert("git-brief".to_string(), 3);

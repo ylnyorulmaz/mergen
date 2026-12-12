@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub(crate) const DEFAULT_CONFIG_FILE: &str = "mergen.toml";
@@ -10,11 +10,18 @@ const DEFAULT_MAX_OUTPUT_LINES: usize = 40;
 const DEFAULT_MAX_OUTPUT_CHARS: usize = 4000;
 const DEFAULT_MAX_TOOL_ITERATIONS: usize = 20;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct Config {
     pub(crate) api_url: String,
     #[serde(default)]
     pub(crate) api_key_env: String,
+    /// An API key stored directly in the configuration file.
+    ///
+    /// It takes precedence over `api_key_env`, but the environment variable is
+    /// the recommended way to keep the key out of the file. The web settings
+    /// panel writes this field with `0600` file permissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) api_key: Option<String>,
     pub(crate) model: String,
     /// Optional model used by `delegate` sub-agents; falls back to `model`.
     #[serde(default)]
@@ -114,6 +121,14 @@ pub(crate) fn env_with_legacy(primary: &str, legacy: &str) -> Option<String> {
 }
 
 pub(crate) fn resolve_api_key(cfg: &Config) -> (Option<String>, Option<String>) {
+    // A key stored directly in the configuration file wins over the
+    // environment, so the web settings panel can set a key without an env var.
+    if let Some(key) = cfg.api_key.as_deref().map(str::trim) {
+        if !key.is_empty() {
+            return (Some(key.to_string()), None);
+        }
+    }
+
     let env_name = cfg.api_key_env.trim();
     if !env_name.is_empty() {
         if let Ok(val) = std::env::var(env_name) {
@@ -280,6 +295,130 @@ pub(crate) fn detect_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Locates the configuration file without parsing it.
+///
+/// Mirrors the search order of [`discover_and_load_config`] so the web UI can
+/// show and edit the very file the harness actually loads.
+#[cfg(feature = "web")]
+pub(crate) fn discover_config_path() -> Option<PathBuf> {
+    if let Some(explicit) = env_with_legacy("MERGEN_CONFIG", "ZEROHERMES_CONFIG") {
+        let path = Path::new(&explicit).to_path_buf();
+        return Some(path);
+    }
+
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let primary_candidates = config_search_candidates(
+        cwd.as_deref(),
+        exe_dir.as_deref(),
+        home_dir.as_deref(),
+        xdg_config_home.as_deref(),
+    );
+    let legacy_candidates = legacy_config_search_candidates(
+        cwd.as_deref(),
+        exe_dir.as_deref(),
+        home_dir.as_deref(),
+        xdg_config_home.as_deref(),
+    );
+
+    find_config_with_fallback(&primary_candidates, &legacy_candidates).map(|f| f.path)
+}
+
+/// A configuration file that failed to parse.
+#[cfg(feature = "web")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfigParseError {
+    /// Human-readable description including the offending line.
+    pub(crate) message: String,
+}
+
+/// Parses raw TOML text into a [`Config`], applying the environment overrides.
+#[cfg(feature = "web")]
+pub(crate) fn parse_config_toml(raw: &str) -> Result<Config, ConfigParseError> {
+    let mut cfg: Config = toml::from_str(raw).map_err(|e| ConfigParseError {
+        message: format!("{e}"),
+    })?;
+    apply_env_overrides(&mut cfg);
+    Ok(cfg)
+}
+
+/// Serialises a [`Config`] back into TOML text.
+#[cfg(feature = "web")]
+pub(crate) fn config_to_toml(cfg: &Config) -> Result<String, String> {
+    toml::to_string_pretty(cfg).map_err(|e| format!("failed to serialise config: {e}"))
+}
+
+/// Writes `contents` to `path` atomically.
+///
+/// The data is written to a temporary file in the same directory and then
+/// renamed over the target, so a reader never observes a half-written file.
+/// On Unix the file is created with `0600` because it may hold an API key.
+#[cfg(feature = "web")]
+pub(crate) fn write_config_atomically(path: &Path, contents: &str) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create `{}`: {e}", dir.display()))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mergen.toml");
+    let unique = format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    );
+    let temp_path = dir.join(unique);
+
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
+    })();
+
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("failed to write `{}`: {e}", temp_path.display()));
+    }
+
+    // `rename` is atomic on Unix; on Windows it replaces the destination too.
+    if let Err(e) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("failed to replace `{}`: {e}", path.display()));
+    }
+
+    // The rename preserves the temporary file's permissions on Unix, so the
+    // mode is enforced again for the (rare) case of an existing target.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(())
+}
+
 pub(crate) fn discover_and_load_config() -> Result<ResolvedConfig, String> {
     if let Some(explicit) = env_with_legacy("MERGEN_CONFIG", "ZEROHERMES_CONFIG") {
         let path = Path::new(&explicit);
@@ -339,6 +478,7 @@ pub(crate) fn discover_and_load_config() -> Result<ResolvedConfig, String> {
         let cfg = Config {
             api_url,
             api_key_env,
+            api_key: None,
             model,
             subagent_model: None,
             max_output_lines: default_max_output_lines(),
@@ -471,6 +611,7 @@ mod tests {
         let mut cfg = Config {
             api_url: "https://api.openai.com/v1".to_string(),
             api_key_env: "MERGEN_API_KEY".to_string(),
+            api_key: None,
             model: "main-model".to_string(),
             subagent_model: None,
             max_output_lines: 40,
