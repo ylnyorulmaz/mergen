@@ -39,6 +39,8 @@ pub(crate) struct ResolvedConfig {
     pub(crate) skills_dir: PathBuf,
     pub(crate) soul_path: PathBuf,
     pub(crate) memory_path: PathBuf,
+    /// Home directory used to resolve user-global `~/.config/mergen/skills` playbooks.
+    pub(crate) home_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,8 +101,7 @@ where
 }
 
 pub(crate) fn env_with_legacy(primary: &str, legacy: &str) -> Option<String> {
-    let (val, is_legacy) =
-        read_env_with_legacy_lookup(primary, legacy, |k| std::env::var(k).ok())?;
+    let (val, is_legacy) = read_env_with_legacy_lookup(primary, legacy, |k| std::env::var(k).ok())?;
     if is_legacy {
         eprintln!(
             "[deprecation] Environment variable `{legacy}` is deprecated; please migrate to `{primary}`."
@@ -246,8 +247,8 @@ fn load_config_from_file(path: &Path) -> Result<ResolvedConfig, String> {
             path.display()
         )
     })?;
-    let mut cfg: Config = toml::from_str(&raw)
-        .map_err(|e| format!("failed to parse `{}`: {e}", path.display()))?;
+    let mut cfg: Config =
+        toml::from_str(&raw).map_err(|e| format!("failed to parse `{}`: {e}", path.display()))?;
     apply_env_overrides(&mut cfg);
 
     let base_dir = path
@@ -261,8 +262,16 @@ fn load_config_from_file(path: &Path) -> Result<ResolvedConfig, String> {
         skills_dir: resolve_path_relative_to(&base_dir, &cfg.skills_dir),
         soul_path: resolve_path_relative_to(&base_dir, &cfg.soul_path),
         memory_path: resolve_path_relative_to(&base_dir, &cfg.memory_path),
+        home_dir: detect_home_dir(),
         cfg,
     })
+}
+
+/// Resolves the user's home directory, used for `~/.config/mergen/skills`.
+pub(crate) fn detect_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 pub(crate) fn discover_and_load_config() -> Result<ResolvedConfig, String> {
@@ -338,6 +347,7 @@ pub(crate) fn discover_and_load_config() -> Result<ResolvedConfig, String> {
             skills_dir: resolve_path_relative_to(&base_dir, &cfg.skills_dir),
             soul_path: resolve_path_relative_to(&base_dir, &cfg.soul_path),
             memory_path: resolve_path_relative_to(&base_dir, &cfg.memory_path),
+            home_dir: detect_home_dir(),
             cfg,
         });
     }
@@ -380,8 +390,11 @@ mod tests {
 
         // Legacy zerohermes.toml is used only when no mergen.toml exists anywhere.
         let legacy_cwd_cfg = cwd.join("zerohermes.toml");
-        std::fs::write(&legacy_cwd_cfg, "api_url = \"http://localhost\"\nmodel = \"m\"\n")
-            .unwrap();
+        std::fs::write(
+            &legacy_cwd_cfg,
+            "api_url = \"http://localhost\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
         assert_eq!(
             find_config_with_fallback(&primary, &legacy),
             Some(DiscoveredConfig {

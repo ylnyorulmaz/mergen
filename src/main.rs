@@ -1,6 +1,7 @@
 mod acp;
 mod config;
 mod memory;
+mod playbooks;
 mod skills;
 mod tools;
 mod worktree;
@@ -20,6 +21,8 @@ use tools::ToolContext;
 
 pub(crate) const DEFAULT_PLANNING_DIR: &str = ".planning";
 const RESUME_PROGRESS_TAIL_LINES: usize = 20;
+/// OpenRouter caps `session_id` at 256 characters.
+const MAX_SESSION_ID_CHARS: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ChatMessage {
@@ -64,6 +67,9 @@ struct ChatCompletionRequest<'a> {
     messages: &'a [ChatMessage],
     tools: &'a Value,
     tool_choice: &'a str,
+    /// OpenRouter sticky-routing key. Omitted entirely for other providers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -304,7 +310,12 @@ pub(crate) type ChatFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(ChatMessage, Option<Usage>), String>> + Send + 'a>>;
 
 pub(crate) trait ChatBackend: Send + Sync {
-    fn chat<'a>(&'a self, messages: &'a [ChatMessage], tools_schema: &'a Value) -> ChatFuture<'a>;
+    fn chat<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+        tools_schema: &'a Value,
+        session_id: Option<&'a str>,
+    ) -> ChatFuture<'a>;
 }
 
 pub(crate) struct LlmClient {
@@ -313,6 +324,8 @@ pub(crate) struct LlmClient {
     api_key: Option<String>,
     api_key_error: Option<String>,
     model: String,
+    /// Whether the endpoint is OpenRouter and therefore supports `session_id` sticky routing.
+    is_openrouter: bool,
 }
 
 impl LlmClient {
@@ -335,6 +348,7 @@ impl LlmClient {
             api_key,
             api_key_error,
             model: cfg.model.clone(),
+            is_openrouter: is_openrouter_endpoint(&cfg.api_url),
         })
     }
 
@@ -342,16 +356,26 @@ impl LlmClient {
         &self,
         messages: &[ChatMessage],
         tools_schema: &Value,
+        session_id: Option<&str>,
     ) -> Result<(ChatMessage, Option<Usage>), String> {
         if let Some(err) = &self.api_key_error {
             return Err(err.clone());
         }
+
+        // `session_id` is an OpenRouter-specific extension: other providers
+        // reject unknown body fields, so it is only sent to OpenRouter.
+        let sticky_session_id = if self.is_openrouter {
+            session_id.map(sanitize_session_id)
+        } else {
+            None
+        };
 
         let body = ChatCompletionRequest {
             model: &self.model,
             messages,
             tools: tools_schema,
             tool_choice: "auto",
+            session_id: sticky_session_id.as_deref(),
         };
 
         let mut req = self.http.post(&self.endpoint).json(&body);
@@ -390,9 +414,55 @@ impl LlmClient {
 }
 
 impl ChatBackend for LlmClient {
-    fn chat<'a>(&'a self, messages: &'a [ChatMessage], tools_schema: &'a Value) -> ChatFuture<'a> {
-        Box::pin(self.chat_impl(messages, tools_schema))
+    fn chat<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+        tools_schema: &'a Value,
+        session_id: Option<&'a str>,
+    ) -> ChatFuture<'a> {
+        Box::pin(self.chat_impl(messages, tools_schema, session_id))
     }
+}
+
+/// Detects an OpenRouter endpoint from the configured base URL.
+pub(crate) fn is_openrouter_endpoint(base_url: &str) -> bool {
+    let trimmed = base_url.trim().to_ascii_lowercase();
+    trimmed.contains("openrouter.ai")
+}
+
+/// Normalizes a session identifier into the shape OpenRouter accepts:
+/// ASCII alphanumerics plus `-` and `_`, at most 256 characters.
+pub(crate) fn sanitize_session_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_SESSION_ID_CHARS));
+    for ch in raw.chars() {
+        if out.chars().count() >= MAX_SESSION_ID_CHARS {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    out
+}
+
+/// Builds a stable session identity from a seed string.
+/// The seed never changes during a session, so every turn of that session
+/// carries the same key and OpenRouter keeps the turns pinned to one provider.
+pub(crate) fn make_session_id(seed: &str) -> String {
+    let mut hasher: u64 = 0xcbf29ce484222325;
+    for byte in seed.as_bytes() {
+        hasher ^= u64::from(*byte);
+        hasher = hasher.wrapping_mul(0x100000001b3);
+    }
+    format!("mergen-{hasher:016x}")
+}
+
+/// Builds the session identity used by the interactive/one-shot CLI.
+/// It is stable for the lifetime of the process.
+pub(crate) fn cli_session_id(cwd: &Path) -> String {
+    make_session_id(&format!("{}|{}", std::process::id(), cwd.display()))
 }
 
 fn chat_completions_url(base_url: &str) -> String {
@@ -408,27 +478,37 @@ fn chat_completions_url(base_url: &str) -> String {
 /// 1. `SOUL.md`
 /// 2. `MEMORY.md` (hot memory, capped at ~60 lines)
 /// 3. Deterministic 1-line-per-skill `skills/` index
+/// 4. Deterministic 1-line-per-playbook `SKILL.md` index (name + one-line description only;
+///    full playbook bodies are never embedded and must be fetched with `load_skill`)
+///
 /// No timestamps or dynamic counters are included so LLM prefix prompt caching stays intact.
 pub(crate) fn build_fixed_system_prompt(
     soul_path: &Path,
     memory_path: &Path,
     skills_dir: &Path,
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
 ) -> String {
     let soul = std::fs::read_to_string(soul_path)
         .unwrap_or_else(|_| "You are Mergen, a concise terminal AI agent.".to_string());
     let hot_memory = memory::read_hot_memory(memory_path);
     let skills_index = skills::build_skills_index(skills_dir)
         .unwrap_or_else(|e| format!("(failed to index skills: {e})"));
+    let playbook_index = playbooks::build_playbook_index(workspace_root, home_dir);
 
     format!(
-        "{}\n\n---\n\n# Hot Memory (MEMORY.md)\n{}\n\n---\n\n# Skills Index (use `read_skill` before executing an unfamiliar skill)\n{}",
+        "{}\n\n---\n\n# Hot Memory (MEMORY.md)\n{}\n\n---\n\n# Skills Index (use `read_skill` before executing an unfamiliar skill)\n{}\n\n---\n\n# Playbooks Index (use `load_skill` to read a SKILL.md playbook before following its steps)\n{}",
         soul.trim(),
         hot_memory.trim(),
-        skills_index.trim()
+        skills_index.trim(),
+        playbook_index.trim()
     )
 }
 
-pub(crate) fn planning_dir_for_checkpoint(cp: &Checkpoint, fallback_planning_dir: &Path) -> PathBuf {
+pub(crate) fn planning_dir_for_checkpoint(
+    cp: &Checkpoint,
+    fallback_planning_dir: &Path,
+) -> PathBuf {
     if let Some(wt_path) = cp.worktree_path.as_deref() {
         let candidate = worktree::planning_dir_for_worktree(Path::new(wt_path));
         if candidate.join("task_plan.md").is_file() || candidate.join("progress.md").is_file() {
@@ -446,10 +526,7 @@ pub(crate) fn reattach_checkpoint_worktree(
     let wt_path = PathBuf::from(wt_path_str);
     if wt_path.is_dir() {
         *active_cwd = wt_path.clone();
-        let branch = cp
-            .worktree_branch
-            .as_deref()
-            .unwrap_or("(unknown branch)");
+        let branch = cp.worktree_branch.as_deref().unwrap_or("(unknown branch)");
         Some(format!(
             "Re-attached session cwd to worktree `{branch}` ({})",
             wt_path.display()
@@ -651,11 +728,7 @@ pub(crate) fn handle_worktree_clean_command(
                     active_cwd.display()
                 )
             } else {
-                format!(
-                    "Removed worktree `{}` ({}).",
-                    wt.branch,
-                    wt.path.display()
-                )
+                format!("Removed worktree `{}` ({}).", wt.branch, wt.path.display())
             }
         }
         Err(e) => format!("[worktree-clean error] {e}"),
@@ -685,7 +758,8 @@ impl TurnObserver for CliTurnObserver {
         eprintln!("[tool] {tool_name} ...");
     }
 
-    fn on_tool_finish(&mut self, _call_id: &str, _tool_name: &str, _output: &str, _is_error: bool) {}
+    fn on_tool_finish(&mut self, _call_id: &str, _tool_name: &str, _output: &str, _is_error: bool) {
+    }
 
     fn on_assistant_message(&mut self, content: &str) {
         println!("\n{content}");
@@ -730,6 +804,7 @@ pub(crate) async fn run_agent_turn<B, O>(
     session_telemetry: &mut SessionTelemetry,
     observer: &mut O,
     mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+    session_id: Option<&str>,
 ) -> Result<TurnOutcome, String>
 where
     B: ChatBackend + ?Sized,
@@ -768,7 +843,7 @@ where
                 }
                 return Ok(TurnOutcome::Cancelled);
             }
-            res = client.chat(messages, tools_schema) => res,
+            res = client.chat(messages, tools_schema, session_id) => res,
         };
 
         let (assistant_msg, usage) = chat_result?;
@@ -823,12 +898,7 @@ where
 
             let Some(exec) = exec_opt else {
                 cancelled = true;
-                observer.on_tool_finish(
-                    &call.id,
-                    &call.function.name,
-                    "Cancelled by client",
-                    true,
-                );
+                observer.on_tool_finish(&call.id, &call.function.name, "Cancelled by client", true);
                 messages.push(ChatMessage {
                     role: "tool".to_string(),
                     content: Some("CANCELLED: turn cancelled by client".to_string()),
@@ -839,12 +909,7 @@ where
                 continue;
             };
 
-            observer.on_tool_finish(
-                &call.id,
-                &call.function.name,
-                &exec.output,
-                exec.is_error,
-            );
+            observer.on_tool_finish(&call.id, &call.function.name, &exec.output, exec.is_error);
 
             if exec.is_error {
                 tripped = loop_breaker.record_error(
@@ -954,6 +1019,9 @@ async fn run() -> Result<(), String> {
     let base_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut active_cwd = base_cwd.clone();
     let planning_dir = base_cwd.join(DEFAULT_PLANNING_DIR);
+    // Stable for the lifetime of the process so OpenRouter keeps every turn of
+    // this session pinned to the same provider (warm prompt cache).
+    let session_id = cli_session_id(&base_cwd);
 
     let tools_schema = tools::tool_definitions();
     let max_output_lines = resolved.cfg.max_output_lines.max(1);
@@ -963,6 +1031,8 @@ async fn run() -> Result<(), String> {
         &resolved.soul_path,
         &resolved.memory_path,
         &resolved.skills_dir,
+        &base_cwd,
+        resolved.home_dir.as_deref(),
     );
     let mut messages = vec![system_chat_message(system_prompt)];
     let mut session_telemetry = SessionTelemetry::default();
@@ -976,6 +1046,8 @@ async fn run() -> Result<(), String> {
             cwd: &mut active_cwd,
             max_output_lines,
             max_output_chars,
+            workspace_root: &base_cwd,
+            home_dir: resolved.home_dir.as_deref(),
         };
         run_agent_turn(
             &client,
@@ -987,6 +1059,7 @@ async fn run() -> Result<(), String> {
             &mut session_telemetry,
             &mut observer,
             None,
+            Some(&session_id),
         )
         .await?;
         return Ok(());
@@ -1081,6 +1154,8 @@ async fn run() -> Result<(), String> {
                         cwd: &mut active_cwd,
                         max_output_lines,
                         max_output_chars,
+                        workspace_root: &base_cwd,
+                        home_dir: resolved.home_dir.as_deref(),
                     };
                     if let Err(err) = run_agent_turn(
                         &client,
@@ -1092,6 +1167,7 @@ async fn run() -> Result<(), String> {
                         &mut session_telemetry,
                         &mut observer,
                         None,
+                        Some(&session_id),
                     )
                     .await
                     {
@@ -1106,6 +1182,8 @@ async fn run() -> Result<(), String> {
                     &resolved.soul_path,
                     &resolved.memory_path,
                     &resolved.skills_dir,
+                    &base_cwd,
+                    resolved.home_dir.as_deref(),
                 );
                 messages.clear();
                 messages.push(system_chat_message(fresh_prefix));
@@ -1118,6 +1196,10 @@ async fn run() -> Result<(), String> {
                     Ok(idx) => println!("{idx}"),
                     Err(e) => eprintln!("[skills error] {e}"),
                 }
+                println!(
+                    "\n{}",
+                    playbooks::format_playbooks_list(&base_cwd, resolved.home_dir.as_deref())
+                );
             }
             "/checkpoints" => match format_checkpoints_list(&memory_store) {
                 Ok(rendered) => println!("{rendered}"),
@@ -1131,6 +1213,8 @@ async fn run() -> Result<(), String> {
                     cwd: &mut active_cwd,
                     max_output_lines,
                     max_output_chars,
+                    workspace_root: &base_cwd,
+                    home_dir: resolved.home_dir.as_deref(),
                 };
                 if let Err(err) = run_agent_turn(
                     &client,
@@ -1142,6 +1226,7 @@ async fn run() -> Result<(), String> {
                     &mut session_telemetry,
                     &mut observer,
                     None,
+                    Some(&session_id),
                 )
                 .await
                 {
@@ -1192,11 +1277,16 @@ mod tests {
             Path::new("SOUL.md"),
             Path::new("MEMORY.md"),
             Path::new("skills"),
+            Path::new("."),
+            None,
         );
         let soul_idx = prompt.find("Mergen").expect("soul present");
-        let mem_idx = prompt.find("# Hot Memory (MEMORY.md)").expect("memory present");
+        let mem_idx = prompt
+            .find("# Hot Memory (MEMORY.md)")
+            .expect("memory present");
         let skills_idx = prompt.find("# Skills Index").expect("skills present");
-        assert!(soul_idx < mem_idx && mem_idx < skills_idx);
+        let playbooks_idx = prompt.find("# Playbooks Index").expect("playbooks present");
+        assert!(soul_idx < mem_idx && mem_idx < skills_idx && skills_idx < playbooks_idx);
     }
 
     #[test]
@@ -1239,8 +1329,7 @@ mod tests {
         assert_eq!(u_missing.completion_tokens, 0);
         assert_eq!(u_missing.cached_input_tokens(), 0);
 
-        let no_usage_json =
-            r#"{"choices": [{"message": {"role": "assistant", "content": "hi"}}]}"#;
+        let no_usage_json = r#"{"choices": [{"message": {"role": "assistant", "content": "hi"}}]}"#;
         let resp_none: ChatCompletionResponse =
             serde_json::from_str(no_usage_json).expect("parse without usage");
         assert!(resp_none.usage.is_none());
@@ -1264,7 +1353,11 @@ mod tests {
     fn loop_breaker_trips_on_two_identical_or_three_consecutive_errors() {
         let mut lb = LoopBreaker::default();
         assert!(lb
-            .record_error("read_file", r#"{"path": "missing.txt"}"#, "ERROR: not found")
+            .record_error(
+                "read_file",
+                r#"{"path": "missing.txt"}"#,
+                "ERROR: not found"
+            )
             .is_none());
         let tripped = lb
             .record_error("read_file", r#"{"path":"missing.txt"}"#, "ERROR: not found")
@@ -1273,7 +1366,9 @@ mod tests {
             tripped,
             LoopBreakerTripped::RepeatedIdenticalCall { ref tool_name, .. } if tool_name == "read_file"
         ));
-        assert!(tripped.diagnostic_message().contains("failed 2 times in a row"));
+        assert!(tripped
+            .diagnostic_message()
+            .contains("failed 2 times in a row"));
 
         let mut lb2 = LoopBreaker::default();
         assert!(lb2
@@ -1364,5 +1459,198 @@ mod tests {
         assert!(clean_msg.contains("Not a Git repository"));
 
         let _ = std::fs::remove_dir_all(&non_git);
+    }
+
+    #[test]
+    fn openrouter_detection_only_matches_openrouter_hosts() {
+        assert!(is_openrouter_endpoint("https://openrouter.ai/api/v1"));
+        assert!(is_openrouter_endpoint("https://OPENROUTER.AI/api/v1"));
+        assert!(is_openrouter_endpoint("  https://openrouter.ai/api/v1  "));
+        assert!(!is_openrouter_endpoint("https://api.openai.com/v1"));
+        assert!(!is_openrouter_endpoint("https://api.anthropic.com/v1"));
+        assert!(!is_openrouter_endpoint("http://localhost:11434/v1"));
+    }
+
+    #[test]
+    fn sanitize_session_id_keeps_safe_chars_and_caps_length() {
+        assert_eq!(sanitize_session_id("mergen-abc_123"), "mergen-abc_123");
+        assert_eq!(sanitize_session_id("a b/c"), "a-b-c");
+        assert_eq!(sanitize_session_id("sess_1f2e_x"), "sess_1f2e_x");
+
+        let long = "z".repeat(400);
+        let capped = sanitize_session_id(&long);
+        assert_eq!(capped.len(), MAX_SESSION_ID_CHARS);
+    }
+
+    #[test]
+    fn make_session_id_is_stable_for_the_same_seed() {
+        assert_eq!(make_session_id("seed-a"), make_session_id("seed-a"));
+        assert_ne!(make_session_id("seed-a"), make_session_id("seed-b"));
+        assert!(make_session_id("seed-a").starts_with("mergen-"));
+    }
+
+    #[test]
+    fn chat_completion_request_omits_session_id_when_absent() {
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: Some("hi".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+        let body = ChatCompletionRequest {
+            model: "m",
+            messages: &messages,
+            tools: &serde_json::json!({}),
+            tool_choice: "auto",
+            session_id: None,
+        };
+        let serialized = serde_json::to_value(&body).unwrap();
+        assert!(
+            serialized.get("session_id").is_none(),
+            "session_id must be absent for non-OpenRouter providers"
+        );
+    }
+
+    #[test]
+    fn chat_completion_request_includes_session_id_when_present() {
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: Some("hi".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+        let body = ChatCompletionRequest {
+            model: "m",
+            messages: &messages,
+            tools: &serde_json::json!({}),
+            tool_choice: "auto",
+            session_id: Some("mergen-deadbeef"),
+        };
+        let serialized = serde_json::to_value(&body).unwrap();
+        assert_eq!(serialized["session_id"], "mergen-deadbeef");
+    }
+
+    /// Minimal single-shot HTTP server that records the request body it receives.
+    async fn spawn_body_recording_server(
+        response_body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Read until the full JSON body (terminated by the closing brace) arrives.
+            loop {
+                let n = match socket.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(idx) = text.find("\r\n\r\n") {
+                    let headers = &text[..idx];
+                    let content_len = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if text.len() - (idx + 4) >= content_len {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&buf).to_string();
+            let body = text
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_string())
+                .unwrap_or(text);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+            body
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[tokio::test]
+    async fn openrouter_requests_carry_session_id_and_other_providers_do_not() {
+        const OK_RESPONSE: &str =
+            r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#;
+
+        // --- OpenRouter-style endpoint: session_id must be present ---
+        let (url, server) = spawn_body_recording_server(OK_RESPONSE).await;
+        let cfg = Config {
+            api_url: url.clone(),
+            api_key_env: "MERGEN_TEST_KEY".to_string(),
+            model: "deepseek/deepseek-chat".to_string(),
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            max_tool_iterations: 20,
+            db_path: String::new(),
+            skills_dir: String::new(),
+            soul_path: String::new(),
+            memory_path: String::new(),
+        };
+        std::env::set_var("MERGEN_TEST_KEY", "test-key");
+
+        // Force OpenRouter detection by pointing the client at an OpenRouter host.
+        let mut client = LlmClient::from_config(&cfg, false).expect("client");
+        client.is_openrouter = true;
+
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: Some("hello".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+        let (_msg, _usage) = client
+            .chat(&messages, &serde_json::json!({}), Some("mergen-abc123"))
+            .await
+            .expect("chat should succeed");
+
+        let body = server.await.expect("server task");
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("body is json");
+        assert_eq!(parsed["session_id"], "mergen-abc123");
+
+        // --- Non-OpenRouter endpoint: session_id must be omitted ---
+        let (url, server) = spawn_body_recording_server(OK_RESPONSE).await;
+        let cfg = Config {
+            api_url: url,
+            ..cfg
+        };
+        let client = LlmClient::from_config(&cfg, false).expect("client");
+        assert!(!client.is_openrouter);
+        let (_msg, _usage) = client
+            .chat(&messages, &serde_json::json!({}), Some("mergen-abc123"))
+            .await
+            .expect("chat should succeed");
+
+        let body = server.await.expect("server task");
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("body is json");
+        assert!(
+            parsed.get("session_id").is_none(),
+            "session_id leaked to a non-OpenRouter provider: {parsed}"
+        );
+
+        std::env::remove_var("MERGEN_TEST_KEY");
     }
 }

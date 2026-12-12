@@ -145,6 +145,7 @@ fn is_primary_branch(branch: &str) -> bool {
 /// Creates an isolated Git worktree for a task:
 /// - Branch: `mergen/<sanitized-slug>-<short-id>`
 /// - Directory: `<temp_dir>/mergen-worktrees/<repo_name>-<short-id>`
+///
 /// Never mutates the user's primary branch or uncommitted files in `repo_root`.
 pub fn create_worktree(repo_root_path: &Path, task_slug: &str) -> Result<WorktreeInfo, String> {
     let root = repo_root(repo_root_path)?;
