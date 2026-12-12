@@ -1,5 +1,6 @@
 mod acp;
 mod config;
+mod delegate;
 mod memory;
 mod playbooks;
 mod skills;
@@ -158,6 +159,11 @@ pub(crate) struct SessionTelemetry {
     pub(crate) completion_tokens: u64,
     pub(crate) llm_turns: u64,
     pub(crate) user_turns: u64,
+    /// Token usage and turns spent inside `delegate` sub-agents.
+    pub(crate) delegate_prompt_tokens: u64,
+    pub(crate) delegate_cached_tokens: u64,
+    pub(crate) delegate_completion_tokens: u64,
+    pub(crate) delegate_turns: u64,
 }
 
 impl SessionTelemetry {
@@ -167,6 +173,25 @@ impl SessionTelemetry {
         self.completion_tokens += turn.completion_tokens;
         self.llm_turns += turn.llm_turns;
         self.user_turns += 1;
+    }
+
+    /// Merges a delegate sub-agent's usage into the parent session totals.
+    pub(crate) fn add_delegate_usage(
+        &mut self,
+        prompt_tokens: u64,
+        cached_tokens: u64,
+        completion_tokens: u64,
+        turns: u64,
+    ) {
+        self.delegate_prompt_tokens += prompt_tokens;
+        self.delegate_cached_tokens += cached_tokens;
+        self.delegate_completion_tokens += completion_tokens;
+        self.delegate_turns += turns;
+
+        self.prompt_tokens += prompt_tokens;
+        self.cached_tokens += cached_tokens;
+        self.completion_tokens += completion_tokens;
+        self.llm_turns += turns;
     }
 
     pub(crate) fn cache_hit_ratio_pct(&self) -> f64 {
@@ -193,6 +218,20 @@ impl SessionTelemetry {
             self.completion_tokens,
             self.prompt_tokens + self.completion_tokens,
             self.cache_hit_ratio_pct()
+        )
+    }
+
+    /// Session telemetry plus the delegate sub-agent breakdown.
+    pub(crate) fn format_stats_with_delegate(&self) -> String {
+        format!(
+            "{}\n\
+             - Delegate turns:    {}\n\
+             - Delegate tokens:   {} in (cached: {}) / {} out",
+            self.format_stats(),
+            self.delegate_turns,
+            self.delegate_prompt_tokens,
+            self.delegate_cached_tokens,
+            self.delegate_completion_tokens
         )
     }
 }
@@ -350,6 +389,21 @@ impl LlmClient {
             model: cfg.model.clone(),
             is_openrouter: is_openrouter_endpoint(&cfg.api_url),
         })
+    }
+
+    /// Creates a copy of this client for use as a `delegate` backend.
+    ///
+    /// The HTTP client is cheap to clone (the connection pool is shared), so
+    /// the delegate reuses the same connection pool as the main agent.
+    pub(crate) fn clone_for_delegate(&self) -> LlmClient {
+        LlmClient {
+            http: self.http.clone(),
+            endpoint: self.endpoint.clone(),
+            api_key: self.api_key.clone(),
+            api_key_error: self.api_key_error.clone(),
+            model: self.model.clone(),
+            is_openrouter: self.is_openrouter,
+        }
     }
 
     async fn chat_impl(
@@ -739,6 +793,8 @@ pub(crate) fn handle_worktree_clean_command(
 pub(crate) trait TurnObserver: Send {
     fn on_tool_start(&mut self, call_id: &str, tool_name: &str, arguments: &str);
     fn on_tool_finish(&mut self, call_id: &str, tool_name: &str, output: &str, is_error: bool);
+    /// Reports the raw arguments of a tool call that just ran.
+    fn on_tool_args(&mut self, _tool_name: &str, _arguments: &str) {}
     fn on_assistant_message(&mut self, content: &str);
     fn on_loop_breaker(&mut self, diagnostic: &str);
     fn on_telemetry(&mut self, summary: &str);
@@ -774,6 +830,37 @@ impl TurnObserver for CliTurnObserver {
     }
 }
 
+/// Observer used by the `delegate` sub-agent.
+///
+/// It stays silent (the parent's stream must not be polluted by sub-agent
+/// chatter) and collects the sub-agent's token usage and modified files so
+/// they can be reported back to the parent.
+#[derive(Debug, Default)]
+pub(crate) struct DelegateObserver {
+    pub(crate) changed_files: Vec<String>,
+}
+
+impl TurnObserver for DelegateObserver {
+    fn on_tool_start(&mut self, _call_id: &str, _tool_name: &str, _arguments: &str) {}
+
+    fn on_tool_finish(&mut self, _call_id: &str, _tool_name: &str, _output: &str, _is_error: bool) {
+    }
+
+    fn on_tool_args(&mut self, tool_name: &str, arguments: &str) {
+        if let Some(path) = tools::changed_file_from_call(tool_name, arguments) {
+            if !self.changed_files.contains(&path) {
+                self.changed_files.push(path);
+            }
+        }
+    }
+
+    fn on_assistant_message(&mut self, _content: &str) {}
+
+    fn on_loop_breaker(&mut self, _diagnostic: &str) {}
+
+    fn on_telemetry(&mut self, _summary: &str) {}
+}
+
 fn is_cancelled(cancel_rx: &Option<&mut watch::Receiver<bool>>) -> bool {
     cancel_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false)
 }
@@ -792,31 +879,68 @@ async fn wait_for_cancel(cancel_rx: &mut Option<&mut watch::Receiver<bool>>) {
     }
 }
 
+/// Options that drive a single Reason -> Act -> Observe turn.
+///
+/// Shared by the main agent and the in-process `delegate` sub-agent so both
+/// run the exact same loop with different tool sets and prompts.
+pub(crate) struct TurnOptions<'a> {
+    pub(crate) tools_schema: &'a Value,
+    pub(crate) user_input: &'a str,
+    pub(crate) max_iterations: usize,
+    pub(crate) session_id: Option<&'a str>,
+}
+
+/// Outcome of a completed turn, including the assistant's final text.
+pub(crate) struct TurnResult {
+    pub(crate) outcome: TurnOutcome,
+    pub(crate) final_text: String,
+    pub(crate) telemetry: TurnTelemetry,
+}
+
 /// Shared Reason -> Act -> Observe turn runner used by both CLI mode and ACP v1 mode.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_agent_turn<B, O>(
     client: &B,
     messages: &mut Vec<ChatMessage>,
-    tools_schema: &Value,
     tool_ctx: &mut ToolContext<'_>,
-    user_input: &str,
-    max_iterations: usize,
+    opts: &TurnOptions<'_>,
     session_telemetry: &mut SessionTelemetry,
     observer: &mut O,
     mut cancel_rx: Option<&mut watch::Receiver<bool>>,
-    session_id: Option<&str>,
 ) -> Result<TurnOutcome, String>
 where
     B: ChatBackend + ?Sized,
     O: TurnObserver + ?Sized,
 {
-    if is_cancelled(&cancel_rx) {
-        return Ok(TurnOutcome::Cancelled);
+    let result = run_turn_core(client, messages, tool_ctx, opts, &mut cancel_rx, observer).await?;
+    session_telemetry.add_turn(&result.telemetry);
+    observer.on_telemetry(&result.telemetry.format_summary());
+    Ok(result.outcome)
+}
+
+/// The shared agent loop. Both the main agent and the delegate use this.
+pub(crate) async fn run_turn_core<B, O>(
+    client: &B,
+    messages: &mut Vec<ChatMessage>,
+    tool_ctx: &mut ToolContext<'_>,
+    opts: &TurnOptions<'_>,
+    cancel_rx: &mut Option<&mut watch::Receiver<bool>>,
+    observer: &mut O,
+) -> Result<TurnResult, String>
+where
+    B: ChatBackend + ?Sized,
+    O: TurnObserver + ?Sized,
+{
+    if is_cancelled(cancel_rx) {
+        return Ok(TurnResult {
+            outcome: TurnOutcome::Cancelled,
+            final_text: String::new(),
+            telemetry: TurnTelemetry::default(),
+        });
     }
 
     messages.push(ChatMessage {
         role: "user".to_string(),
-        content: Some(user_input.to_string()),
+        content: Some(opts.user_input.to_string()),
         tool_calls: None,
         tool_call_id: None,
         name: None,
@@ -825,25 +949,25 @@ where
     let mut turn_telemetry = TurnTelemetry::default();
     let mut loop_breaker = LoopBreaker::default();
 
-    for _iter in 1..=max_iterations {
-        if is_cancelled(&cancel_rx) {
-            if turn_telemetry.llm_turns > 0 {
-                session_telemetry.add_turn(&turn_telemetry);
-                observer.on_telemetry(&turn_telemetry.format_summary());
-            }
-            return Ok(TurnOutcome::Cancelled);
+    for _iter in 1..=opts.max_iterations {
+        if is_cancelled(cancel_rx) {
+            return Ok(TurnResult {
+                outcome: TurnOutcome::Cancelled,
+                final_text: String::new(),
+                telemetry: turn_telemetry,
+            });
         }
 
         let chat_result = tokio::select! {
             biased;
-            _ = wait_for_cancel(&mut cancel_rx) => {
-                if turn_telemetry.llm_turns > 0 {
-                    session_telemetry.add_turn(&turn_telemetry);
-                    observer.on_telemetry(&turn_telemetry.format_summary());
-                }
-                return Ok(TurnOutcome::Cancelled);
+            _ = wait_for_cancel(cancel_rx) => {
+                return Ok(TurnResult {
+                    outcome: TurnOutcome::Cancelled,
+                    final_text: String::new(),
+                    telemetry: turn_telemetry,
+                });
             }
-            res = client.chat(messages, tools_schema, session_id) => res,
+            res = client.chat(messages, opts.tools_schema, opts.session_id) => res,
         };
 
         let (assistant_msg, usage) = chat_result?;
@@ -855,9 +979,11 @@ where
         if pending_calls.is_empty() {
             let reply = assistant_msg.content.unwrap_or_default();
             observer.on_assistant_message(&reply);
-            session_telemetry.add_turn(&turn_telemetry);
-            observer.on_telemetry(&turn_telemetry.format_summary());
-            return Ok(TurnOutcome::Completed);
+            return Ok(TurnResult {
+                outcome: TurnOutcome::Completed,
+                final_text: reply,
+                telemetry: turn_telemetry,
+            });
         }
 
         let mut tripped: Option<LoopBreakerTripped> = None;
@@ -876,7 +1002,7 @@ where
                 continue;
             }
 
-            if cancelled || is_cancelled(&cancel_rx) {
+            if cancelled || is_cancelled(cancel_rx) {
                 cancelled = true;
                 messages.push(ChatMessage {
                     role: "tool".to_string(),
@@ -892,7 +1018,7 @@ where
 
             let exec_opt = tokio::select! {
                 biased;
-                _ = wait_for_cancel(&mut cancel_rx) => None,
+                _ = wait_for_cancel(cancel_rx) => None,
                 exec = tools::execute_tool(&call.function.name, &call.function.arguments, tool_ctx) => Some(exec),
             };
 
@@ -910,6 +1036,7 @@ where
             };
 
             observer.on_tool_finish(&call.id, &call.function.name, &exec.output, exec.is_error);
+            observer.on_tool_args(&call.function.name, &call.function.arguments);
 
             if exec.is_error {
                 tripped = loop_breaker.record_error(
@@ -931,24 +1058,27 @@ where
         }
 
         if cancelled {
-            session_telemetry.add_turn(&turn_telemetry);
-            observer.on_telemetry(&turn_telemetry.format_summary());
-            return Ok(TurnOutcome::Cancelled);
+            return Ok(TurnResult {
+                outcome: TurnOutcome::Cancelled,
+                final_text: String::new(),
+                telemetry: turn_telemetry,
+            });
         }
 
         if let Some(reason) = tripped {
             let diagnostic = reason.diagnostic_message();
             observer.on_loop_breaker(&diagnostic);
-            session_telemetry.add_turn(&turn_telemetry);
-            observer.on_telemetry(&turn_telemetry.format_summary());
-            return Ok(TurnOutcome::LoopBreakerAborted);
+            return Ok(TurnResult {
+                outcome: TurnOutcome::LoopBreakerAborted,
+                final_text: String::new(),
+                telemetry: turn_telemetry,
+            });
         }
     }
 
-    session_telemetry.add_turn(&turn_telemetry);
-    observer.on_telemetry(&turn_telemetry.format_summary());
     Err(format!(
-        "reached max tool iterations ({max_iterations}) without final response"
+        "reached max tool iterations ({}) without final response",
+        opts.max_iterations
     ))
 }
 
@@ -1003,10 +1133,26 @@ async fn run() -> Result<(), String> {
         }
         CliMode::Acp => {
             let resolved = config::discover_and_load_config()?;
-            let client: Arc<dyn ChatBackend> =
-                Arc::new(LlmClient::from_config(&resolved.cfg, false)?);
+            let llm_client = LlmClient::from_config(&resolved.cfg, false)?;
+            let client: Arc<dyn ChatBackend> = Arc::new(llm_client);
             let memory_store = Arc::new(MemoryStore::open(&resolved.db_path)?);
-            let runtime = Arc::new(acp::AcpRuntime::new(resolved, client, memory_store));
+
+            // The delegate may run on its own model; otherwise it reuses the
+            // main client.
+            let delegate_backend: Arc<dyn ChatBackend + Send + Sync> =
+                match resolved.cfg.subagent_model.as_deref().map(str::trim) {
+                    Some(model) if !model.is_empty() => {
+                        let mut delegate_cfg = resolved.cfg.clone();
+                        delegate_cfg.model = model.to_string();
+                        Arc::new(LlmClient::from_config(&delegate_cfg, false)?)
+                    }
+                    _ => Arc::new(LlmClient::from_config(&resolved.cfg, false)?),
+                };
+
+            let runtime = Arc::new(
+                acp::AcpRuntime::new(resolved, client, memory_store)
+                    .with_delegate_backend(Some(delegate_backend)),
+            );
             return acp::run_acp_stdio(runtime).await;
         }
         CliMode::OneShot(_) | CliMode::Interactive => {}
@@ -1038,30 +1184,59 @@ async fn run() -> Result<(), String> {
     let mut session_telemetry = SessionTelemetry::default();
     let mut observer = CliTurnObserver;
 
-    if let CliMode::OneShot(prompt) = mode {
-        let mut tool_ctx = ToolContext {
-            memory: &memory_store,
-            skills_dir: &resolved.skills_dir,
-            planning_dir: &planning_dir,
-            cwd: &mut active_cwd,
-            max_output_lines,
-            max_output_chars,
-            workspace_root: &base_cwd,
-            home_dir: resolved.home_dir.as_deref(),
+    // The delegate runs on its own model when `subagent_model` is configured,
+    // otherwise it reuses the main model.
+    let delegate_client: Arc<dyn ChatBackend + Send + Sync> =
+        match resolved.cfg.subagent_model.as_deref().map(str::trim) {
+            Some(model) if !model.is_empty() => {
+                let mut delegate_cfg = resolved.cfg.clone();
+                delegate_cfg.model = model.to_string();
+                match LlmClient::from_config(&delegate_cfg, false) {
+                    Ok(sub_client) => Arc::new(sub_client),
+                    Err(_) => Arc::new(client.clone_for_delegate()),
+                }
+            }
+            _ => Arc::new(client.clone_for_delegate()),
         };
-        run_agent_turn(
-            &client,
-            &mut messages,
-            &tools_schema,
-            &mut tool_ctx,
-            &prompt,
-            resolved.cfg.max_tool_iterations,
-            &mut session_telemetry,
-            &mut observer,
-            None,
-            Some(&session_id),
-        )
-        .await?;
+    let mut delegate_usage = delegate::DelegateUsage::default();
+
+    if let CliMode::OneShot(prompt) = mode {
+        {
+            let mut tool_ctx = ToolContext {
+                memory: &memory_store,
+                skills_dir: &resolved.skills_dir,
+                planning_dir: &planning_dir,
+                cwd: &mut active_cwd,
+                max_output_lines,
+                max_output_chars,
+                workspace_root: &base_cwd,
+                home_dir: resolved.home_dir.as_deref(),
+                full_tool_schema: Some(&tools_schema),
+                delegate_backend: Some(&delegate_client),
+                delegate_usage: Some(&mut delegate_usage),
+            };
+            run_agent_turn(
+                &client,
+                &mut messages,
+                &mut tool_ctx,
+                &TurnOptions {
+                    tools_schema: &tools_schema,
+                    user_input: &prompt,
+                    max_iterations: resolved.cfg.max_tool_iterations,
+                    session_id: Some(&session_id),
+                },
+                &mut session_telemetry,
+                &mut observer,
+                None,
+            )
+            .await?;
+        }
+        session_telemetry.add_delegate_usage(
+            delegate_usage.prompt_tokens,
+            delegate_usage.cached_tokens,
+            delegate_usage.completion_tokens,
+            delegate_usage.turns,
+        );
         return Ok(());
     }
 
@@ -1132,7 +1307,7 @@ async fn run() -> Result<(), String> {
         match input {
             "/exit" | "/quit" => break,
             "/stats" => {
-                println!("{}", session_telemetry.format_stats());
+                println!("{}", session_telemetry.format_stats_with_delegate());
             }
             "/worktrees" => {
                 println!("{}", handle_worktrees_command(&base_cwd, &active_cwd));
@@ -1147,32 +1322,45 @@ async fn run() -> Result<(), String> {
                         "[resume] Loading checkpoint #{}: `{}` (last step: {}) into user turn...",
                         cp.id, cp.task, cp.step
                     );
-                    let mut tool_ctx = ToolContext {
-                        memory: &memory_store,
-                        skills_dir: &resolved.skills_dir,
-                        planning_dir: &planning_dir,
-                        cwd: &mut active_cwd,
-                        max_output_lines,
-                        max_output_chars,
-                        workspace_root: &base_cwd,
-                        home_dir: resolved.home_dir.as_deref(),
-                    };
-                    if let Err(err) = run_agent_turn(
-                        &client,
-                        &mut messages,
-                        &tools_schema,
-                        &mut tool_ctx,
-                        &resume_prompt,
-                        resolved.cfg.max_tool_iterations,
-                        &mut session_telemetry,
-                        &mut observer,
-                        None,
-                        Some(&session_id),
-                    )
-                    .await
                     {
-                        eprintln!("[error] {err}");
+                        let mut tool_ctx = ToolContext {
+                            memory: &memory_store,
+                            skills_dir: &resolved.skills_dir,
+                            planning_dir: &planning_dir,
+                            cwd: &mut active_cwd,
+                            max_output_lines,
+                            max_output_chars,
+                            workspace_root: &base_cwd,
+                            home_dir: resolved.home_dir.as_deref(),
+                            full_tool_schema: Some(&tools_schema),
+                            delegate_backend: Some(&delegate_client),
+                            delegate_usage: Some(&mut delegate_usage),
+                        };
+                        if let Err(err) = run_agent_turn(
+                            &client,
+                            &mut messages,
+                            &mut tool_ctx,
+                            &TurnOptions {
+                                tools_schema: &tools_schema,
+                                user_input: &resume_prompt,
+                                max_iterations: resolved.cfg.max_tool_iterations,
+                                session_id: Some(&session_id),
+                            },
+                            &mut session_telemetry,
+                            &mut observer,
+                            None,
+                        )
+                        .await
+                        {
+                            eprintln!("[error] {err}");
+                        }
                     }
+                    session_telemetry.add_delegate_usage(
+                        delegate_usage.prompt_tokens,
+                        delegate_usage.cached_tokens,
+                        delegate_usage.completion_tokens,
+                        delegate_usage.turns,
+                    );
                 }
                 Ok(None) => println!("(no in_progress checkpoints found to resume)"),
                 Err(e) => eprintln!("[resume error] {e}"),
@@ -1206,32 +1394,45 @@ async fn run() -> Result<(), String> {
                 Err(e) => eprintln!("[checkpoints error] {e}"),
             },
             _ => {
-                let mut tool_ctx = ToolContext {
-                    memory: &memory_store,
-                    skills_dir: &resolved.skills_dir,
-                    planning_dir: &planning_dir,
-                    cwd: &mut active_cwd,
-                    max_output_lines,
-                    max_output_chars,
-                    workspace_root: &base_cwd,
-                    home_dir: resolved.home_dir.as_deref(),
-                };
-                if let Err(err) = run_agent_turn(
-                    &client,
-                    &mut messages,
-                    &tools_schema,
-                    &mut tool_ctx,
-                    input,
-                    resolved.cfg.max_tool_iterations,
-                    &mut session_telemetry,
-                    &mut observer,
-                    None,
-                    Some(&session_id),
-                )
-                .await
                 {
-                    eprintln!("[error] {err}");
+                    let mut tool_ctx = ToolContext {
+                        memory: &memory_store,
+                        skills_dir: &resolved.skills_dir,
+                        planning_dir: &planning_dir,
+                        cwd: &mut active_cwd,
+                        max_output_lines,
+                        max_output_chars,
+                        workspace_root: &base_cwd,
+                        home_dir: resolved.home_dir.as_deref(),
+                        full_tool_schema: Some(&tools_schema),
+                        delegate_backend: Some(&delegate_client),
+                        delegate_usage: Some(&mut delegate_usage),
+                    };
+                    if let Err(err) = run_agent_turn(
+                        &client,
+                        &mut messages,
+                        &mut tool_ctx,
+                        &TurnOptions {
+                            tools_schema: &tools_schema,
+                            user_input: input,
+                            max_iterations: resolved.cfg.max_tool_iterations,
+                            session_id: Some(&session_id),
+                        },
+                        &mut session_telemetry,
+                        &mut observer,
+                        None,
+                    )
+                    .await
+                    {
+                        eprintln!("[error] {err}");
+                    }
                 }
+                session_telemetry.add_delegate_usage(
+                    delegate_usage.prompt_tokens,
+                    delegate_usage.cached_tokens,
+                    delegate_usage.completion_tokens,
+                    delegate_usage.turns,
+                );
             }
         }
     }
@@ -1347,6 +1548,22 @@ mod tests {
         assert_eq!(session.llm_turns, 2);
         assert_eq!(session.user_turns, 1);
         assert!((session.cache_hit_ratio_pct() - (900.0 / 1400.0 * 100.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn delegate_usage_is_aggregated_into_the_session_telemetry() {
+        let mut session = SessionTelemetry::default();
+        session.add_delegate_usage(500, 200, 80, 3);
+        session.add_delegate_usage(100, 50, 20, 1);
+
+        assert_eq!(session.delegate_prompt_tokens, 600);
+        assert_eq!(session.delegate_cached_tokens, 250);
+        assert_eq!(session.delegate_completion_tokens, 100);
+        assert_eq!(session.delegate_turns, 4);
+
+        let stats = session.format_stats_with_delegate();
+        assert!(stats.contains("Delegate turns:    4"));
+        assert!(stats.contains("Delegate tokens:   600 in (cached: 250) / 100 out"));
     }
 
     #[test]
@@ -1601,6 +1818,7 @@ mod tests {
             api_url: url.clone(),
             api_key_env: "MERGEN_TEST_KEY".to_string(),
             model: "deepseek/deepseek-chat".to_string(),
+            subagent_model: None,
             max_output_lines: 40,
             max_output_chars: 4000,
             max_tool_iterations: 20,
