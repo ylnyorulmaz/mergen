@@ -1,6 +1,8 @@
 mod acp;
 mod axi;
 mod config;
+#[cfg(feature = "cron")]
+mod cron;
 mod delegate;
 mod gauge;
 #[cfg(feature = "mcp")]
@@ -76,6 +78,38 @@ impl NoMcp {
 
     pub(crate) async fn shutdown_all(&self) {}
 }
+
+/// The scheduled jobs of a workspace. Without `--features cron` this is an
+/// empty placeholder, so no cron code is compiled in at all.
+#[cfg(feature = "cron")]
+pub(crate) type SessionCron = cron::CronService;
+/// The scheduled jobs of a workspace. Without `--features cron` this is an
+/// empty placeholder, so no cron code is compiled in at all.
+#[cfg(not(feature = "cron"))]
+pub(crate) type SessionCron = NoCron;
+
+/// Stand-in for the cron service in builds without the `cron` feature.
+#[cfg(not(feature = "cron"))]
+#[derive(Debug, Default)]
+pub(crate) struct NoCron;
+
+#[cfg(not(feature = "cron"))]
+impl NoCron {
+    /// Warns (on stderr) when `[cron]` is configured but cannot be used.
+    pub(crate) fn from_config(cfg: &config::Config, _workspace_root: &Path) -> Self {
+        if cfg.cron.is_some() {
+            eprintln!(
+                "[cron] `[cron]` is configured but this binary was built without `--features cron`; ignoring it"
+            );
+        }
+        Self
+    }
+}
+
+/// The single static line that announces the cron tools. Present exactly
+/// when the binary is built with `--features cron`.
+pub(crate) const CRON_PROMPT_LINE: &str =
+    "Cron tools available: cron_add (in=5m / every=15m), cron_list, cron_remove.";
 
 /// Names of the usable MCP servers in `cfg` (always empty without the
 /// `mcp` feature). Decides whether the MCP meta-tools are offered at all.
@@ -861,7 +895,8 @@ pub(crate) const TOOL_OUTPUT_CONTRACT: &str = concat!(
 /// 3. Deterministic 1-line-per-skill `skills/` index
 /// 4. Deterministic 1-line-per-playbook `SKILL.md` index (name + one-line description only;
 ///    full playbook bodies are never embedded and must be fetched with `load_skill`)
-/// 5. With `--features mcp` and configured servers: one static line naming
+/// 5. With `--features cron`: one static line naming the cron tools
+/// 6. With `--features mcp` and configured servers: one static line naming
 ///    them (never a tool list or schema)
 ///
 /// No timestamps or dynamic counters are included so LLM prefix prompt caching stays intact.
@@ -888,6 +923,12 @@ pub(crate) fn build_fixed_system_prompt(
         skills_index.trim(),
         playbook_index.trim()
     );
+    // A fixed line, independent of the jobs on disk, so scheduling or
+    // finishing a job never changes the prefix.
+    if cfg!(feature = "cron") {
+        prompt.push_str("\n\n---\n\n");
+        prompt.push_str(CRON_PROMPT_LINE);
+    }
     // Server names only: tool lists and schemas are fetched on demand, so
     // this line is as static as the rest of the prefix.
     if let Some(line) = mcp_prompt_line(mcp_servers) {
@@ -1501,6 +1542,8 @@ pub(crate) struct CliTurnEnv<'a> {
     pub(crate) file_tracker: &'a tools::FileTracker,
     /// The session's MCP servers (an empty placeholder without `mcp`).
     pub(crate) mcp: &'a SessionMcp,
+    /// The workspace's scheduled jobs (an empty placeholder without `cron`).
+    pub(crate) cron: &'a SessionCron,
 }
 
 /// Runs one CLI turn and merges its delegate usage into the session totals.
@@ -1540,6 +1583,8 @@ where
             depth: 0,
             file_tracker: Some(env.file_tracker),
             mcp: Some(env.mcp),
+            cron: Some(env.cron),
+            cron_job: None,
         };
         run_agent_turn(
             client,
@@ -1572,6 +1617,12 @@ enum CliMode {
         host: String,
         port: u16,
     },
+    /// `mergen cron run`: run the scheduler in the foreground.
+    #[cfg(feature = "cron")]
+    CronRun,
+    /// `mergen cron list`: print the scheduled jobs and exit.
+    #[cfg(feature = "cron")]
+    CronList,
     Help,
     Version,
 }
@@ -1684,6 +1735,15 @@ fn parse_cli_args(args: &[String]) -> Result<CliMode, String> {
     match args {
         [] => Ok(CliMode::Interactive),
         [flag] if flag == "--acp" => Ok(CliMode::Acp),
+        #[cfg(feature = "cron")]
+        [cmd, sub] if cmd == "cron" && sub == "run" => Ok(CliMode::CronRun),
+        #[cfg(feature = "cron")]
+        [cmd, sub] if cmd == "cron" && sub == "list" => Ok(CliMode::CronList),
+        #[cfg(not(feature = "cron"))]
+        [cmd, sub] if cmd == "cron" && (sub == "run" || sub == "list") => Err(
+            "this binary was built without the `cron` feature; rebuild with `--features cron` to use `mergen cron`"
+                .to_string(),
+        ),
         [flag] if flag == "--help" || flag == "-h" => Ok(CliMode::Help),
         [flag] if flag == "--version" || flag == "-V" => Ok(CliMode::Version),
         _ => Ok(CliMode::OneShot(args.join(" "))),
@@ -1728,6 +1788,9 @@ async fn run_web_mode(host: &str, port: u16) -> Result<(), String> {
         &mcp.server_names(),
     );
 
+    let resolved_for_cron = resolved.clone();
+    #[cfg(feature = "cron")]
+    let (cron_client, cron_delegate) = (Arc::clone(&client), Arc::clone(&delegate));
     let state = Arc::new(web::WebState {
         models: tokio::sync::Mutex::new((
             resolved.cfg.model.clone(),
@@ -1747,9 +1810,90 @@ async fn run_web_mode(host: &str, port: u16) -> Result<(), String> {
         cwd: tokio::sync::Mutex::new(base_cwd.clone()),
         files: tools::FileTracker::default(),
         mcp,
+        cron: Arc::new(SessionCron::from_config(&resolved_for_cron.cfg, &base_cwd)),
     });
 
+    // The scheduler shares the job store with the session: jobs added in the
+    // chat run here. It uses the backends of startup; restart to move jobs
+    // to another model.
+    #[cfg(feature = "cron")]
+    {
+        let env = Arc::new(cron::CronEnv::new(
+            &resolved_for_cron,
+            &base_cwd,
+            cron_client,
+            cron_delegate,
+            Arc::clone(&state.memory),
+        ));
+        tokio::spawn(Arc::clone(&state.cron).run_scheduler(env));
+        eprintln!(
+            "[cron] scheduler running: every {}s, jobs in {}",
+            state.cron.settings().tick_secs,
+            state.cron.store_path().display()
+        );
+    }
+
     web::serve(state).await
+}
+
+/// `mergen cron run`: recovers interrupted jobs, then runs due jobs every
+/// `tick_secs` until the process is stopped. Run one scheduler per
+/// workspace (`mergen --web` already includes one).
+#[cfg(feature = "cron")]
+async fn run_cron_mode() -> Result<(), String> {
+    let resolved = config::discover_and_load_config()?;
+    let client: Arc<dyn ChatBackend + Send + Sync> =
+        Arc::new(LlmClient::from_config(&resolved.cfg, true)?);
+    let delegate: Arc<dyn ChatBackend + Send + Sync> =
+        match resolved.cfg.subagent_model.as_deref().map(str::trim) {
+            Some(model) if !model.is_empty() => {
+                let mut delegate_cfg = resolved.cfg.clone();
+                delegate_cfg.model = model.to_string();
+                Arc::new(LlmClient::from_config(&delegate_cfg, false)?)
+            }
+            _ => Arc::new(LlmClient::from_config(&resolved.cfg, false)?),
+        };
+    let memory = Arc::new(MemoryStore::open(&resolved.db_path)?);
+    let base_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let service = Arc::new(SessionCron::from_config(&resolved.cfg, &base_cwd));
+    let env = Arc::new(cron::CronEnv::new(
+        &resolved, &base_cwd, client, delegate, memory,
+    ));
+    eprintln!(
+        "[cron] scheduler running: every {}s, jobs in {} (Ctrl-C to stop)",
+        service.settings().tick_secs,
+        service.store_path().display()
+    );
+    service.run_scheduler(env).await;
+    Ok(())
+}
+
+/// `mergen cron list`: the jobs on disk, as a TOON table on stdout.
+#[cfg(feature = "cron")]
+fn print_cron_jobs() -> Result<(), String> {
+    let resolved = config::discover_and_load_config()?;
+    let base_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let service = SessionCron::from_config(&resolved.cfg, &base_cwd);
+    let jobs = service.load_jobs()?;
+    let rows: Vec<Vec<String>> = jobs
+        .iter()
+        .map(|job| {
+            let view = cron::job_view(job);
+            ["id", "name", "schedule", "next_run", "status"]
+                .iter()
+                .map(|key| view[key].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .collect();
+    println!(
+        "{}",
+        axi::toon_table(
+            "jobs",
+            &["id", "name", "schedule", "next_run", "status"],
+            &rows
+        )
+    );
+    Ok(())
 }
 
 #[tokio::main]
@@ -1788,12 +1932,23 @@ async fn run() -> Result<(), String> {
                    mergen --web --host 0.0.0.0   Bind another address (requires MERGEN_WEB_TOKEN)\n\
                    mergen --web --port 9000      Use another port"
             );
+            #[cfg(feature = "cron")]
+            println!(
+                "\n\
+                 Scheduled jobs (jobs in .mergen/cron.json; `mergen --web` also runs them):\n\
+                   mergen cron run               Run due jobs until stopped\n\
+                   mergen cron list              List scheduled jobs"
+            );
             return Ok(());
         }
         #[cfg(feature = "web")]
         CliMode::Web { host, port } => {
             return run_web_mode(&host, port).await;
         }
+        #[cfg(feature = "cron")]
+        CliMode::CronRun => return run_cron_mode().await,
+        #[cfg(feature = "cron")]
+        CliMode::CronList => return print_cron_jobs(),
         CliMode::Acp => {
             let resolved = config::discover_and_load_config()?;
             let llm_client = LlmClient::from_config(&resolved.cfg, false)?;
@@ -1834,6 +1989,7 @@ async fn run() -> Result<(), String> {
 
     // MCP servers are only named here; each starts on first use.
     let mcp = SessionMcp::from_config(&resolved.cfg, &base_cwd);
+    let cron = SessionCron::from_config(&resolved.cfg, &base_cwd);
     let tools_schema = tools::session_tool_definitions(&mcp.server_names());
     let max_output_lines = resolved.cfg.max_output_lines.max(1);
     let max_output_chars = resolved.cfg.max_output_chars.max(256);
@@ -1880,6 +2036,7 @@ async fn run() -> Result<(), String> {
         config: &resolved.cfg,
         file_tracker: &file_tracker,
         mcp: &mcp,
+        cron: &cron,
     };
 
     if let CliMode::OneShot(prompt) = mode {
@@ -2508,6 +2665,7 @@ mod tests {
             context_window: None,
             pricing: None,
             mcp: None,
+            cron: None,
         };
         std::env::set_var("MERGEN_TEST_KEY", "test-key");
 
@@ -2645,6 +2803,7 @@ mod tests {
             context_window: None,
             pricing: None,
             mcp: None,
+            cron: None,
         }
     }
 
@@ -2665,6 +2824,7 @@ mod tests {
             context_window: None,
             pricing: None,
             mcp: None,
+            cron: None,
         };
         let mut client = LlmClient::from_config(&cfg, true).expect("client");
         client.retry = RetryPolicy {
@@ -2945,6 +3105,7 @@ mod tests {
             config: &plain_config(),
             file_tracker: &tools::FileTracker::default(),
             mcp: &SessionMcp::from_config(&plain_config(), Path::new(".")),
+            cron: &SessionCron::from_config(&plain_config(), Path::new(".")),
         };
         let mut messages = vec![system_chat_message("fixed prefix".to_string())];
         let mut cwd = root.clone();
@@ -3101,6 +3262,7 @@ mod tests {
             config: &config,
             file_tracker: &tracker,
             mcp: &SessionMcp::from_config(&plain_config(), Path::new(".")),
+            cron: &SessionCron::from_config(&plain_config(), Path::new(".")),
         };
         let mut messages = vec![system_chat_message(prefix.clone())];
         let mut cwd = root.clone();
@@ -3292,6 +3454,181 @@ mod tests {
         assert_eq!(with.as_bytes(), build(&servers).as_bytes());
     }
 
+    #[test]
+    fn the_cron_prompt_line_is_static_and_present_exactly_with_the_feature() {
+        let missing = std::env::temp_dir().join("mergen_no_such_soul_dir_cron");
+        let build = || {
+            build_fixed_system_prompt(
+                &missing.join("SOUL.md"),
+                &missing.join("MEMORY.md"),
+                &missing.join("skills"),
+                &missing,
+                None,
+                &[],
+            )
+        };
+        let prompt = build();
+        assert_eq!(
+            prompt.matches(CRON_PROMPT_LINE).count(),
+            usize::from(cfg!(feature = "cron"))
+        );
+        if cfg!(feature = "cron") {
+            assert!(prompt.ends_with(&format!("\n\n---\n\n{CRON_PROMPT_LINE}")));
+        }
+        assert_eq!(prompt.as_bytes(), build().as_bytes());
+    }
+
+    #[test]
+    fn cron_subcommands_parse_only_with_the_feature() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        #[cfg(feature = "cron")]
+        {
+            assert_eq!(
+                parse_cli_args(&args(&["cron", "run"])),
+                Ok(CliMode::CronRun)
+            );
+            assert_eq!(
+                parse_cli_args(&args(&["cron", "list"])),
+                Ok(CliMode::CronList)
+            );
+        }
+        #[cfg(not(feature = "cron"))]
+        assert!(parse_cli_args(&args(&["cron", "run"]))
+            .unwrap_err()
+            .contains("--features cron"));
+        // Anything else stays a one-shot prompt.
+        assert_eq!(
+            parse_cli_args(&args(&["cron", "jobs", "please"])),
+            Ok(CliMode::OneShot("cron jobs please".to_string()))
+        );
+    }
+
+    #[cfg(feature = "cron")]
+    #[tokio::test]
+    async fn cron_tool_calls_never_touch_the_system_prefix() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("mergen_cron_prefix_{nanos}"));
+        std::fs::create_dir_all(root.join("skills")).unwrap();
+        std::fs::write(root.join("SOUL.md"), "# Soul\n").unwrap();
+        let prefix = build_fixed_system_prompt(
+            &root.join("SOUL.md"),
+            &root.join("MEMORY.md"),
+            &root.join("skills"),
+            &root,
+            None,
+            &[],
+        );
+        assert!(prefix.ends_with(CRON_PROMPT_LINE));
+
+        let call = |name: &str, args: &str| assistant_reply("", Some((name, args)));
+        let backend = RecordingBackend {
+            replies: std::sync::Mutex::new(
+                vec![
+                    (
+                        call(
+                            "cron_add",
+                            r#"{"name":"tests","schedule":"every=15m","prompt":"run tests"}"#,
+                        ),
+                        usage(1_000, 20),
+                    ),
+                    (call("cron_list", "{}"), usage(1_100, 20)),
+                    (
+                        call(
+                            "cron_add",
+                            r#"{"name":"bad","schedule":"every=5s","prompt":"x"}"#,
+                        ),
+                        usage(1_200, 20),
+                    ),
+                    (call("cron_list", "{}"), usage(1_300, 20)),
+                    (assistant_reply("scheduled", None), usage(1_400, 10)),
+                ]
+                .into(),
+            ),
+            requests: std::sync::Mutex::new(Vec::new()),
+        };
+        let delegate_backend: Arc<dyn ChatBackend + Send + Sync> =
+            Arc::new(QueueBackend::new(vec![]));
+        let store = MemoryStore::open_in_memory().unwrap();
+        let schema = tools::session_tool_definitions(&[]);
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let config = plain_config();
+        let tracker = tools::FileTracker::default();
+        let mcp = SessionMcp::from_config(&config, &root);
+        let cron = SessionCron::from_config(&config, &root);
+        let env = CliTurnEnv {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            workspace_root: &root,
+            home_dir: None,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            max_iterations: 8,
+            tools_schema: &schema,
+            delegate_backend: &delegate_backend,
+            session_id: "cron-prefix-test",
+            config: &config,
+            file_tracker: &tracker,
+            mcp: &mcp,
+            cron: &cron,
+        };
+        let mut messages = vec![system_chat_message(prefix.clone())];
+        let mut cwd = root.clone();
+        let mut telemetry = SessionTelemetry::default();
+        let mut observer = CliTurnObserver;
+        run_cli_turn(
+            &backend,
+            &env,
+            &mut messages,
+            &mut cwd,
+            "schedule the tests",
+            &mut telemetry,
+            &mut observer,
+        )
+        .await
+        .expect("turn");
+
+        let requests = backend.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 5);
+        for (i, request) in requests.iter().enumerate() {
+            assert_eq!(
+                request[0].content.as_deref().unwrap().as_bytes(),
+                prefix.as_bytes(),
+                "call {i} changed the system prompt"
+            );
+            if i > 0 {
+                let before = serialized(&requests[i - 1]);
+                assert_eq!(&serialized(request)[..before.len()], &before[..]);
+            }
+        }
+        let tools: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.as_deref().unwrap())
+            .collect();
+        assert!(tools[0].starts_with("ok=true id="), "{}", tools[0]);
+        assert!(
+            tools[1].starts_with("ok=true count=1/20\njobs[1]{"),
+            "{}",
+            tools[1]
+        );
+        assert!(
+            tools[2].starts_with("ok=false err=invalid_schedule"),
+            "{}",
+            tools[2]
+        );
+        // Every tool result ends with the gauge, never the prompt.
+        assert!(tools
+            .iter()
+            .all(|t| t.lines().last().unwrap().starts_with("[gauge turn=")));
+        assert_eq!(cron.load_jobs().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn mcp_turns_never_touch_the_system_prefix() {
@@ -3360,6 +3697,7 @@ mod tests {
             config: &config,
             file_tracker: &tracker,
             mcp: &mcp,
+            cron: &SessionCron::from_config(&config, &root),
         };
         let mut messages = vec![system_chat_message(prefix.clone())];
         let mut cwd = root.clone();

@@ -76,6 +76,9 @@ struct SessionState {
     /// MCP servers of this session, started lazily in its `cwd` and stopped
     /// on `/reset` or when the session is dropped.
     mcp: crate::SessionMcp,
+    /// Scheduled jobs of this session's workspace (`.mergen/cron.json`).
+    /// They persist across `/reset`; a scheduler runs them.
+    cron: crate::SessionCron,
 }
 
 struct PromptJob {
@@ -282,6 +285,7 @@ fn handle_session_new(
 
     let session_id = generate_session_id();
     let mcp = crate::SessionMcp::from_config(&runtime.resolved.cfg, &cwd);
+    let cron = crate::SessionCron::from_config(&runtime.resolved.cfg, &cwd);
     let system_prompt = build_fixed_system_prompt(
         &runtime.resolved.soul_path,
         &runtime.resolved.memory_path,
@@ -300,6 +304,7 @@ fn handle_session_new(
         telemetry: SessionTelemetry::default(),
         files: crate::tools::FileTracker::default(),
         mcp,
+        cron,
     };
 
     let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<PromptJob>();
@@ -614,6 +619,8 @@ async fn run_prompt_with_engine(
         depth: 0,
         file_tracker: Some(&session.files),
         mcp: Some(&session.mcp),
+        cron: Some(&session.cron),
+        cron_job: None,
     };
 
     let mut observer = AcpTurnObserver::new(session.id.clone(), out_tx.clone());
@@ -1039,6 +1046,7 @@ mod tests {
             context_window: None,
             pricing: None,
             mcp: None,
+            cron: None,
         };
         let resolved = ResolvedConfig {
             cfg,
@@ -1792,6 +1800,7 @@ mod tests {
             context_window: None,
             pricing: None,
             mcp: None,
+            cron: None,
         };
         let resolved = ResolvedConfig {
             cfg,

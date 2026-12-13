@@ -53,6 +53,31 @@ pub(crate) struct Config {
     /// built with `--features mcp` starts them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mcp: Option<McpConfig>,
+    /// Scheduled jobs (`[cron]`). Parsed and written back by every build, but
+    /// only a binary built with `--features cron` runs jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cron: Option<CronConfig>,
+}
+
+/// The `[cron]` table; every field is optional.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub(crate) struct CronConfig {
+    /// How often the scheduler looks for due jobs (default 15 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tick_secs: Option<u64>,
+    /// Maximum number of stored jobs (default 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_jobs: Option<usize>,
+    /// Tool-loop budget of a job run when `cron_add` gives none (default 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) default_max_turns: Option<usize>,
+    /// Wall-clock limit of a job run (default 120 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) default_timeout_secs: Option<u64>,
+    /// Optional URL that receives a JSON summary after every run. It often
+    /// embeds a token, so the settings panel masks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) notify_webhook: Option<String>,
 }
 
 /// The `[mcp]` table.
@@ -567,6 +592,7 @@ pub(crate) fn discover_and_load_config() -> Result<ResolvedConfig, String> {
             context_window: None,
             pricing: None,
             mcp: None,
+            cron: None,
         };
         return Ok(ResolvedConfig {
             db_path: resolve_path_relative_to(&base_dir, &cfg.db_path),
@@ -703,6 +729,7 @@ mod tests {
             context_window: None,
             pricing: None,
             mcp: None,
+            cron: None,
         };
 
         std::env::set_var("MERGEN_SUBAGENT_MODEL", "anthropic/claude-haiku");
@@ -737,6 +764,12 @@ mod tests {
                     "args =",
                     "env =",
                     "timeout_secs =",
+                    "[cron]",
+                    "tick_secs =",
+                    "max_jobs =",
+                    "default_max_turns =",
+                    "default_timeout_secs =",
+                    "notify_webhook =",
                 ] {
                     if let Some(rest) = line.strip_prefix("# ") {
                         if rest.starts_with(key) {
@@ -781,11 +814,24 @@ mod tests {
         assert_eq!(fs.timeout_secs, Some(30));
         assert_eq!(reparsed.mcp, cfg.mcp);
 
+        // So does `[cron]`, in every build.
+        let cron = cfg.cron.as_ref().expect("cron table");
+        assert_eq!(cron.tick_secs, Some(15));
+        assert_eq!(cron.max_jobs, Some(20));
+        assert_eq!(cron.default_max_turns, Some(6));
+        assert_eq!(cron.default_timeout_secs, Some(120));
+        assert!(cron
+            .notify_webhook
+            .as_deref()
+            .is_some_and(|url| url.starts_with("https://api.telegram.org/bot")));
+        assert_eq!(reparsed.cron, cfg.cron);
+
         let plain: Config = toml::from_str(example).unwrap();
         assert!(plain.pricing.is_none());
         assert_eq!(plain.context_window, None);
         assert!(!toml::to_string_pretty(&plain).unwrap().contains("pricing"));
         assert!(plain.mcp.is_none());
+        assert!(plain.cron.is_none());
         assert!(!toml::to_string_pretty(&plain).unwrap().contains("mcp"));
     }
 }

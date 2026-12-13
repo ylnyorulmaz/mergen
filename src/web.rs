@@ -286,6 +286,9 @@ pub(crate) struct WebState {
     /// MCP servers of the session (an empty placeholder without `mcp`).
     /// The set is fixed at startup, like the tool schema.
     pub(crate) mcp: crate::SessionMcp,
+    /// Scheduled jobs of the workspace (an empty placeholder without
+    /// `cron`). Shared with the scheduler task; `/reset` leaves them alone.
+    pub(crate) cron: Arc<crate::SessionCron>,
 }
 
 impl WebState {
@@ -532,6 +535,24 @@ async fn serve_ui(stream: &mut TcpStream) -> Result<(), String> {
 }
 
 /// Builds the status payload shown in the dashboard.
+/// Jobs on disk and the latest finished runs, for the UI's CRON card. Built
+/// without `--features cron`, the route does not exist (404) and the card
+/// stays hidden.
+#[cfg(feature = "cron")]
+fn cron_payload(state: &WebState) -> Value {
+    let (jobs, error) = match state.cron.load_jobs() {
+        Ok(jobs) => (jobs.iter().map(crate::cron::job_view).collect(), None),
+        Err(err) => (Vec::new(), Some(err)),
+    };
+    json!({
+        "jobs": jobs,
+        "events": state.cron.recent_events(),
+        "max_jobs": state.cron.settings().max_jobs,
+        "tick_secs": state.cron.settings().tick_secs,
+        "error": error,
+    })
+}
+
 async fn status_payload(state: &WebState) -> Value {
     let telemetry = state.telemetry.lock().await.clone();
     let (model, subagent_model) = state.models().await;
@@ -780,26 +801,56 @@ fn mask_secret(value: &str) -> String {
     }
 }
 
-/// Masks credential-like values of `[mcp.servers.*.env]` inside a raw TOML
+/// Secret values of a configuration besides `api_key`: credential-like
+/// `[mcp.servers.*.env]` values and `[cron] notify_webhook`, whose URL
+/// usually embeds a bot token.
+fn config_secret_values(cfg: &crate::config::Config) -> Vec<String> {
+    let mut secrets: Vec<String> = cfg
+        .mcp
+        .iter()
+        .flat_map(|mcp| mcp.servers.values())
+        .flat_map(|server| server.env.iter())
+        .filter(|(key, _)| is_secret_env_key(key))
+        .map(|(_, value)| value.clone())
+        .collect();
+    secrets.extend(
+        cfg.cron
+            .iter()
+            .filter_map(|cron| cron.notify_webhook.clone()),
+    );
+    secrets.retain(|value| !value.trim().is_empty() && !is_masked_key(value));
+    secrets
+}
+
+/// Masks the secret values of [`config_secret_values`] inside a raw TOML
 /// document, like the API key: the settings panel never shows them in
 /// clear text. Values are matched as complete quoted strings.
-fn mask_mcp_secrets_in_toml(raw: &str) -> String {
+fn mask_config_secrets_in_toml(raw: &str) -> String {
     let Ok(cfg) = crate::config::parse_config_toml(raw) else {
         return raw.to_string();
     };
     let mut out = raw.to_string();
-    for server in cfg.mcp.iter().flat_map(|mcp| mcp.servers.values()) {
-        for (key, value) in &server.env {
-            if !is_secret_env_key(key) || value.trim().is_empty() || is_masked_key(value) {
-                continue;
-            }
-            let masked = mask_secret(value);
-            out = out
-                .replace(&format!("\"{value}\""), &format!("\"{masked}\""))
-                .replace(&format!("'{value}'"), &format!("'{masked}'"));
-        }
+    for value in config_secret_values(&cfg) {
+        let masked = mask_secret(&value);
+        out = out
+            .replace(&format!("\"{value}\""), &format!("\"{masked}\""))
+            .replace(&format!("'{value}'"), &format!("'{masked}'"));
     }
     out
+}
+
+/// Restores `[cron] notify_webhook` when it comes back masked; a masked
+/// value with no stored original is dropped rather than saved.
+fn restore_masked_webhook(cfg: &mut crate::config::Config, previous: &crate::config::Config) {
+    let Some(cron) = cfg.cron.as_mut() else {
+        return;
+    };
+    if cron.notify_webhook.as_deref().is_some_and(is_masked_key) {
+        cron.notify_webhook = previous
+            .cron
+            .as_ref()
+            .and_then(|cron| cron.notify_webhook.clone());
+    }
 }
 
 /// Restores MCP `env` values that come back masked from the raw editor; a
@@ -859,14 +910,14 @@ fn restore_masked_key(cfg: &mut crate::config::Config, previous: &crate::config:
 
 /// Reads the raw configuration file of the running session.
 ///
-/// The API key and credential-like MCP `env` values inside the document are
-/// masked before it leaves the server.
+/// The API key, credential-like MCP `env` values and the cron webhook URL
+/// inside the document are masked before it leaves the server.
 fn read_raw_config(state: &WebState) -> (Option<String>, Option<PathBuf>) {
     let Some(path) = state.config_path.clone() else {
         return (None, None);
     };
     let raw = std::fs::read_to_string(&path).ok();
-    let raw = raw.map(|text| mask_mcp_secrets_in_toml(&mask_api_key_in_toml(&text)));
+    let raw = raw.map(|text| mask_config_secrets_in_toml(&mask_api_key_in_toml(&text)));
     (raw, Some(path))
 }
 
@@ -1106,6 +1157,7 @@ async fn apply_raw_update(state: &WebState, raw: &str) -> Result<(), String> {
     let previous = state.resolved().await.cfg;
     restore_masked_key(&mut cfg, &previous);
     restore_masked_mcp_env(&mut cfg, &previous);
+    restore_masked_webhook(&mut cfg, &previous);
 
     let text = crate::config::config_to_toml(&cfg)?;
     crate::config::write_config_atomically(path, &text)?;
@@ -1378,6 +1430,8 @@ async fn handle_connection(state: &Arc<WebState>, stream: &mut TcpStream) -> Res
         ("GET", "/api/skills") => write_json(stream, 200, &skills_payload(state).await).await,
         ("GET", "/api/worktrees") => write_json(stream, 200, &worktrees_payload(state).await).await,
         ("GET", "/api/config") => write_json(stream, 200, &config_payload(state).await).await,
+        #[cfg(feature = "cron")]
+        ("GET", "/api/cron") => write_json(stream, 200, &cron_payload(state)).await,
         ("GET", _) | ("HEAD", _) => write_json(stream, 404, &json!({ "error": "not found" })).await,
         ("POST", "/api/config") => {
             let payload: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
@@ -1512,6 +1566,8 @@ async fn stream_chat_turn(
                 depth: 0,
                 file_tracker: Some(&turn_state.files),
                 mcp: Some(&turn_state.mcp),
+                cron: Some(turn_state.cron.as_ref()),
+                cron_job: None,
             };
             let opts = TurnOptions {
                 tools_schema: &turn_state.tools_schema,
@@ -1809,6 +1865,7 @@ mod tests {
             context_window: None,
             pricing: None,
             mcp: None,
+            cron: None,
         }
     }
 
@@ -1871,6 +1928,7 @@ mod tests {
             cwd: tokio::sync::Mutex::new(root.to_path_buf()),
             files: crate::tools::FileTracker::default(),
             mcp: crate::SessionMcp::from_config(&test_config(root), root),
+            cron: Arc::new(crate::SessionCron::from_config(&test_config(root), root)),
         })
     }
 
@@ -2591,6 +2649,49 @@ mod tests {
         assert!(saved.contains("ghp_supersecret_9q7w"), "saved: {saved}");
         assert!(!saved.contains("***"), "no mask was written: {saved}");
         assert!(saved.contains("other/model"), "saved: {saved}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn config_endpoint_masks_the_cron_webhook_and_keeps_it_on_save() {
+        let root = unique_dir("config-cron-mask");
+        let path = write_test_config(&root);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let webhook = "https://api.telegram.org/bot123456:AAH-secret-token/sendMessage?chat_id=42";
+        std::fs::write(
+            &path,
+            format!("{contents}\n[cron]\ntick_secs = 15\nnotify_webhook = \"{webhook}\"\n"),
+        )
+        .unwrap();
+
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state_with_config(&root, backend, None, Some(path.clone())).await;
+        let addr = start_server(Arc::clone(&state)).await;
+        let response = raw_request(&addr, &get_request("/api/config", Some(TEST_TOKEN))).await;
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+        assert!(!body.contains("AAH-secret-token"), "token leaked: {body}");
+        assert!(!body.contains("123456"), "bot id leaked: {body}");
+        assert!(body.contains("***d=42"), "body: {body}");
+        assert!(body.contains("tick_secs = 15"), "the rest stays readable");
+
+        // Saving the masked document keeps the real URL on disk.
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let raw = payload["raw_config"]
+            .as_str()
+            .unwrap()
+            .replace("tick_secs = 15", "tick_secs = 30");
+        let request = json!({ "raw_config": raw }).to_string();
+        let response = raw_request(
+            &addr,
+            &post_request("/api/config", &request, Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(webhook), "saved: {saved}");
+        assert!(!saved.contains("***"), "no mask was written: {saved}");
+        assert!(saved.contains("tick_secs = 30"), "saved: {saved}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -3396,5 +3497,93 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "cron")]
+    #[tokio::test]
+    async fn chat_schedules_a_job_api_cron_lists_it_and_reset_keeps_it() {
+        let root = unique_dir("cron-web");
+        let backend = Arc::new(MockBackend::new(vec![
+            (
+                tool_call_message(
+                    "cron_add",
+                    r#"{"name":"<b>nightly</b>","schedule":"every=1h","prompt":"run the tests"}"#,
+                ),
+                None,
+            ),
+            (text_message("scheduled"), None),
+        ]));
+        let state = test_state(&root, backend, None).await;
+        let addr = start_server(Arc::clone(&state)).await;
+
+        let response = raw_request(
+            &addr,
+            &post_request(
+                "/api/chat",
+                r#"{"message":"schedule it"}"#,
+                Some(TEST_TOKEN),
+            ),
+        )
+        .await;
+        assert!(response.contains("ok=true id="), "{response}");
+        assert!(root.join(".mergen/cron.json").exists());
+
+        // /api/cron needs the token like every other route.
+        let denied = raw_request(&addr, &get_request("/api/cron", None)).await;
+        assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+        let listing = raw_request(&addr, &get_request("/api/cron", Some(TEST_TOKEN))).await;
+        assert!(listing.starts_with("HTTP/1.1 200"), "{listing}");
+        let body: Value = serde_json::from_str(listing.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["jobs"].as_array().unwrap().len(), 1);
+        let job = &body["jobs"][0];
+        // The name is data; the UI renders it with textContent.
+        assert_eq!(job["name"], "<b>nightly</b>");
+        assert_eq!(job["schedule"], "every=1h");
+        assert_eq!(job["status"], "pending");
+        assert!(job["next_run"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(body["max_jobs"], 20);
+        assert!(body["events"].as_array().unwrap().is_empty());
+
+        // /reset clears the conversation and telemetry, never the jobs.
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", r#"{"message":"/reset"}"#, Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.contains("telemetry zeroed"), "{response}");
+        assert_eq!(state.messages.lock().await.len(), 1);
+        assert_eq!(
+            state.cron.load_jobs().unwrap().len(),
+            1,
+            "jobs survive /reset"
+        );
+        let listing = raw_request(&addr, &get_request("/api/cron", Some(TEST_TOKEN))).await;
+        assert!(listing.contains("every=1h"), "{listing}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(feature = "cron"))]
+    #[tokio::test]
+    async fn without_the_cron_feature_api_cron_is_not_found() {
+        let root = unique_dir("no-cron-web");
+        let state = test_state(&root, Arc::new(MockBackend::new(vec![])), None).await;
+        let addr = start_server(state).await;
+        let response = raw_request(&addr, &get_request("/api/cron", Some(TEST_TOKEN))).await;
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_ui_renders_cron_data_as_text_only() {
+        let ui = include_str!("../assets/ui.html");
+        let start = ui
+            .find("async function refreshCron()")
+            .expect("cron card code");
+        let end = start + ui[start..].find("/* ---------- chat").unwrap();
+        let code = &ui[start..end];
+        assert!(code.contains("textContent"));
+        assert!(!code.contains("innerHTML"), "{code}");
+        assert!(ui.contains(r#"<section id="cronCard" style="display:none">"#));
     }
 }

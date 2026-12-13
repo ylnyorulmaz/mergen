@@ -72,6 +72,7 @@ mergen/
     ├── axi.rs               # AXI envelope (status line / body / next hint), TOON tables, log digests
     ├── gauge.rs             # FuelGauge telemetry line appended to tool results
     ├── mcp.rs               # (--features mcp) stdio JSON-RPC MCP client: lazy spawn, env isolation, timeouts
+    ├── cron.rs              # (--features cron) persistent jobs in .mergen/cron.json, scheduler, webhook
     └── worktree.rs          # Optional Git worktree manager (sanitized mergen/* branches, summaries, safe cleanup)
 ```
 
@@ -208,6 +209,63 @@ Because the system prompt only ever names the servers, the prefix stays byte-for
 - **Secrets in the settings panel.** Credential-like `env` values (`*TOKEN*`, `*KEY*`, `*SECRET*`, …) are masked in the web raw config editor, and saving the masked text keeps the stored values.
 
 The `[mcp]` table is parsed and preserved by every build, so saving settings from a binary without `--features mcp` never drops it. Such a binary prints one warning and ignores the servers.
+
+## Scheduled Jobs (v0.10, optional)
+
+Mergen can run prompts later: once (`in=5m`) or on a repeat (`every=15m`). Like MCP and the web UI, this is opt-in at compile time and adds no crate (it uses the existing `tokio`, `serde_json` and `reqwest`):
+
+```bash
+cargo build --release --features cron          # headless + cron
+cargo build --release --features web,cron      # web UI + cron (the usual pairing)
+```
+
+The model gets three tools, and the system prompt gets one fixed line at its end (`Cron tools available: cron_add (in=5m / every=15m), cron_list, cron_remove.`). Nothing about the jobs themselves ever enters the prompt, so the prefix stays byte-for-byte identical however jobs are added, run or removed.
+
+| Tool | What it returns |
+|---|---|
+| `cron_add(name, schedule, prompt, max_turns?)` | `ok=true id=3f9a0c1e next_run="2026-12-13T10:15:00Z" one_shot=false` |
+| `cron_list()` | `ok=true count=2/20` + a TOON table `jobs[2]{id,name,schedule,next_run,last_status}:` |
+| `cron_remove(id)` | `ok=true id=...`, or `err=not_found` with `next: call cron_list ...` |
+
+A bad schedule returns `err=invalid_schedule` with a `next:` example. Durations are `<n>s|m|h|d`; `every=` must be at least `1m`, and both kinds are capped at `365d`.
+
+**Where jobs run.** Jobs are stored in `.mergen/cron.json` in the workspace, so a job added from the CLI, ACP or the web UI is the same job. They run while a scheduler is up:
+
+```bash
+mergen --web          # the web server always runs the scheduler (with --features cron)
+mergen cron run       # or a headless scheduler in the foreground
+mergen cron list      # print the jobs and exit
+```
+
+Run one scheduler per workspace. Two schedulers would not run a job twice (see below), but they would race for due jobs.
+
+**How a run works.**
+- **Isolated session.** Each run starts from the fixed system prompt and an empty history, with the workspace root as its cwd.
+- **Hard budget.** A run is capped at `max_turns` tool rounds (default 6, at most 20) and `timeout_secs` wall-clock seconds (default 120). Hitting either ends the run with `max_turns` or `timeout`.
+- **No overlap.** A job is marked `running` when the scheduler claims it. A due job that is still running is skipped.
+- **One-shot jobs delete themselves** after their run. A repeating job records `last_run_at`, `last_status`, `last_summary` and `last_log_path`, and is scheduled again.
+- **Full transcript in a log.** Every run writes `.mergen/logs/cron-<id>-….log` with the prompt, each tool call and the answer; a one-line summary goes to the store.
+- **Restart safe.** Writes go to a temp file renamed over `cron.json`, under a lock file shared with other Mergen processes. A scheduler that starts clears `running` flags left by a crash and marks those jobs `interrupted`. A corrupt store is reported and never overwritten.
+
+**Safety.**
+- **No chains.** A running job may call `cron_list`, but `cron_add` and `cron_remove` return `err=cron_nested_forbidden`, so a job cannot reschedule itself. Its schema does not even list them.
+- **No sub-agent access.** `delegate` sub-agents never see the cron tools, and the dispatcher refuses them outside a session.
+- **No MCP in jobs.** Jobs run without MCP servers.
+- **Limits.** `max_jobs` (default 20) caps the store.
+- **A job has the main agent's other tools,** `bash_exec` included, and runs unattended. Only schedule prompts you would run yourself.
+
+**Notifications.** With `notify_webhook` set, each finished run (success or failure) is POSTed as JSON: `text` and `content` hold a one-line summary (the fields Telegram, Slack and Discord read), next to `job_id`, `name`, `status`, `summary`, `finished_at`, `duration_secs` and `log`. Delivery is best effort: a failure is logged on stderr, without the URL, and never affects the run. In the web UI, the **Cron** card in the right panel lists the jobs and the latest runs (`GET /api/cron`, token required).
+
+```toml
+[cron]
+tick_secs = 15
+max_jobs = 20
+default_max_turns = 6
+default_timeout_secs = 120
+# notify_webhook = "https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>"
+```
+
+The web settings editor masks `notify_webhook` like an API key, and saving the masked text keeps the stored URL. `/reset` clears the conversation and the telemetry but never the jobs: remove them with `cron_remove`. The `[cron]` table is parsed and preserved by every build; a binary without `--features cron` prints one warning and ignores it.
 
 ## Git Worktree Isolation Workflow (v0.4)
 

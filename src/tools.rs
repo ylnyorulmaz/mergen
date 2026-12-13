@@ -60,6 +60,12 @@ pub struct ToolContext<'a> {
     /// MCP servers reachable from this context. `None` (delegates, tests)
     /// makes every MCP tool fail before anything is spawned.
     pub mcp: Option<&'a crate::SessionMcp>,
+    /// Scheduled jobs reachable from this context. `None` (delegates,
+    /// tests) makes every cron tool fail.
+    pub cron: Option<&'a crate::SessionCron>,
+    /// Id of the cron job this context runs, if any. A running job may list
+    /// jobs but never add or remove one, so it cannot schedule itself again.
+    pub cron_job: Option<&'a str>,
 }
 
 /// Size and modification time of a file at the moment the agent saw it.
@@ -187,26 +193,38 @@ pub struct ToolExecution {
 /// check refuses them by name in every build.
 pub(crate) const MCP_TOOL_NAMES: &[&str] = &["mcp_list", "mcp_inspect", "mcp_call"];
 
-/// The tool schema of a session: the built-in tools plus, with `--features
-/// mcp` and at least one configured server, the three MCP meta-tools. With
-/// no server the schema is exactly [`tool_definitions`], so MCP costs no
-/// tokens at all.
-#[cfg(feature = "mcp")]
+/// The cron tools. They exist only with `--features cron`, but the policy
+/// check refuses them by name in every build.
+pub(crate) const CRON_TOOL_NAMES: &[&str] = &["cron_add", "cron_list", "cron_remove"];
+
+/// The tool schema of a session: the built-in tools, then the three MCP
+/// meta-tools (with `--features mcp` and at least one configured server),
+/// then the three cron tools (with `--features cron`). With neither feature,
+/// or no MCP server and no cron, the schema is exactly [`tool_definitions`],
+/// so the optional features cost no tokens at all.
 pub fn session_tool_definitions(mcp_servers: &[String]) -> Value {
+    #[cfg(feature = "mcp")]
+    let mcp_tools = if mcp_servers.is_empty() {
+        Vec::new()
+    } else {
+        mcp_tool_definitions()
+    };
+    #[cfg(not(feature = "mcp"))]
+    let mcp_tools: Vec<Value> = {
+        let _ = mcp_servers;
+        Vec::new()
+    };
+    #[cfg(feature = "cron")]
+    let cron_tools = crate::cron::tool_definitions();
+    #[cfg(not(feature = "cron"))]
+    let cron_tools: Vec<Value> = Vec::new();
+
     let mut tools = tool_definitions();
-    if !mcp_servers.is_empty() {
-        if let Value::Array(list) = &mut tools {
-            list.extend(mcp_tool_definitions());
-        }
+    if let Value::Array(list) = &mut tools {
+        list.extend(mcp_tools);
+        list.extend(cron_tools);
     }
     tools
-}
-
-/// The tool schema of a session. Built without `--features mcp`, it is
-/// always exactly [`tool_definitions`].
-#[cfg(not(feature = "mcp"))]
-pub fn session_tool_definitions(_mcp_servers: &[String]) -> Value {
-    tool_definitions()
 }
 
 /// Schemas of `mcp_list`, `mcp_inspect` and `mcp_call`. Server tools are
@@ -666,6 +684,19 @@ async fn dispatch_envelope(
     if let Err(reason) = check_tool_policy(name, ctx) {
         return Err(Envelope::from_error_message(reason).field("tool", name));
     }
+    // A running cron job may list jobs but not add or remove them: a job
+    // that schedules itself would turn into an endless, billed chain.
+    if let Some(job) = ctx.cron_job {
+        if name == "cron_add" || name == "cron_remove" {
+            return Err(Envelope::error(
+                "cron_nested_forbidden",
+                format!("a running cron job cannot call `{name}`"),
+            )
+            .field("tool", name)
+            .field("job", job)
+            .with_next("finish this run with a summary; schedule jobs from a normal session"));
+        }
+    }
 
     match name {
         "bash_exec" => run_bash_exec(parse_args(name, args_json)?, ctx).await,
@@ -699,6 +730,12 @@ async fn dispatch_envelope(
         "mcp_inspect" => run_mcp_inspect(parse_args(name, args_json)?, ctx).await,
         #[cfg(feature = "mcp")]
         "mcp_call" => run_mcp_call(parse_args(name, args_json)?, ctx).await,
+        #[cfg(feature = "cron")]
+        "cron_add" => crate::cron::run_cron_add(parse_args(name, args_json)?, ctx),
+        #[cfg(feature = "cron")]
+        "cron_list" => crate::cron::run_cron_list(ctx),
+        #[cfg(feature = "cron")]
+        "cron_remove" => crate::cron::run_cron_remove(parse_args(name, args_json)?, ctx),
         other => Err(Envelope::from_error_message(format!(
             "unknown tool `{other}`"
         ))),
@@ -718,6 +755,11 @@ fn check_tool_policy(name: &str, ctx: &ToolContext<'_>) -> Result<(), String> {
     if MCP_TOOL_NAMES.contains(&name) && ctx.mcp.is_none() {
         return Err(format!(
             "tool `{name}` is not permitted in this context: MCP servers are only reachable from the main agent"
+        ));
+    }
+    if CRON_TOOL_NAMES.contains(&name) && ctx.cron.is_none() {
+        return Err(format!(
+            "tool `{name}` is not permitted in this context: cron jobs are only managed from the main agent"
         ));
     }
     if name == "delegate" && ctx.depth >= delegate::MAX_DELEGATE_DEPTH {
@@ -1012,7 +1054,7 @@ fn save_log(ctx: &ToolContext<'_>, kind: &str, content: &str) -> Result<String, 
     })
 }
 
-fn write_log_file(dir: &Path, kind: &str, content: &str) -> Result<PathBuf, String> {
+pub(crate) fn write_log_file(dir: &Path, kind: &str, content: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     // Keep the logs out of `git status`: `.mergen/.gitignore` ignores the
     // whole directory, itself included.
@@ -1431,6 +1473,8 @@ async fn run_delegate(args: DelegateArgs, ctx: &mut ToolContext<'_>) -> Result<S
         depth: ctx.depth.saturating_add(1),
         file_tracker: ctx.file_tracker,
         mcp: None,
+        cron: None,
+        cron_job: None,
     };
 
     let result = crate::run_turn_core(
@@ -2370,6 +2414,8 @@ mod tests {
             depth: 0,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         }
     }
 
@@ -2837,6 +2883,8 @@ exit 101"#;
             depth: 0,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         };
 
         let start_res = execute_tool(
@@ -2907,6 +2955,8 @@ exit 101"#;
             depth: 0,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         };
 
         skills::save_skill(&skills_dir, "check_disk", "Inspect disk space", "df -h")
@@ -2958,6 +3008,8 @@ exit 101"#;
             depth: 0,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         };
 
         let write_res = execute_tool(
@@ -3053,6 +3105,8 @@ exit 101"#;
             depth: 0,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         };
 
         // 1. Start checkpoint with use_worktree = true
@@ -3183,6 +3237,8 @@ exit 101"#;
             depth: 0,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         };
 
         let res = execute_tool(
@@ -3329,6 +3385,8 @@ exit 101"#;
             depth: 0,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         };
 
         let res = execute_tool(
@@ -3374,6 +3432,8 @@ exit 101"#;
             depth: 0,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         };
 
         let res = execute_tool("delegate", r#"{"task":"   "}"#, &mut ctx).await;
@@ -3410,6 +3470,8 @@ exit 101"#;
             depth: 0,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         };
 
         let res = execute_tool(
@@ -3460,6 +3522,8 @@ exit 101"#;
             depth: 0,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         };
 
         let res = execute_tool(
@@ -3502,6 +3566,8 @@ exit 101"#;
             depth: 0,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         };
 
         let res = execute_tool("delegate", r#"{"task":"anything"}"#, &mut ctx).await;
@@ -3589,6 +3655,8 @@ exit 101"#;
             depth: 0,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         };
 
         let res = execute_tool(
@@ -3689,6 +3757,8 @@ exit 101"#;
             depth: 0,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         };
 
         let res = execute_tool(
@@ -3793,6 +3863,8 @@ exit 101"#;
             depth: 1,
             file_tracker: None,
             mcp: None,
+            cron: None,
+            cron_job: None,
         };
 
         let res = execute_tool("delegate", r#"{"task":"nested"}"#, &mut ctx).await;
@@ -4442,12 +4514,21 @@ exit 101"#;
     #[cfg(feature = "mcp")]
     #[test]
     fn the_mcp_meta_tools_are_offered_only_when_a_server_is_configured() {
-        // No server: the schema is byte-for-byte the built-in one (zero tokens).
+        // No server: no MCP tool, so MCP costs zero tokens. Without the
+        // cron feature that is byte-for-byte the built-in schema.
+        let without = schema_tool_names(&session_tool_definitions(&[]));
+        assert!(!without.iter().any(|n| n.starts_with("mcp_")));
+        #[cfg(not(feature = "cron"))]
         assert_eq!(session_tool_definitions(&[]), tool_definitions());
         let with = schema_tool_names(&session_tool_definitions(&["fake".to_string()]));
         let base = schema_tool_names(&tool_definitions());
+        // Built-in tools first, then the MCP meta-tools, then (with `cron`)
+        // the cron tools.
         assert_eq!(&with[..base.len()], &base[..]);
-        assert_eq!(&with[base.len()..], MCP_TOOL_NAMES);
+        assert_eq!(&with[base.len()..base.len() + 3], MCP_TOOL_NAMES);
+        let rest: Vec<String> = with[base.len() + 3..].to_vec();
+        let without_rest: Vec<String> = without[base.len()..].to_vec();
+        assert_eq!(rest, without_rest);
     }
 
     #[cfg(feature = "mcp")]
@@ -4777,6 +4858,8 @@ exit 101"#;
         assert!(mcp.server_names().is_empty());
 
         let schema = session_tool_definitions(&["filesystem".to_string()]);
+        assert_eq!(schema, session_tool_definitions(&[]));
+        #[cfg(not(feature = "cron"))]
         assert_eq!(schema, tool_definitions());
         assert!(!schema_tool_names(&schema)
             .iter()
@@ -4800,5 +4883,232 @@ exit 101"#;
         );
         mcp.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "cron")]
+    fn cron_service(root: &Path) -> crate::cron::CronService {
+        crate::cron::CronService::new(
+            root,
+            crate::cron::CronSettings {
+                tick_secs: 15,
+                max_jobs: 20,
+                default_max_turns: 6,
+                default_timeout_secs: 120,
+                notify_webhook: None,
+            },
+        )
+    }
+
+    #[cfg(feature = "cron")]
+    #[tokio::test]
+    async fn cron_add_list_and_remove_speak_axi_and_toon() {
+        let root = unique_test_root("cron_tools");
+        std::fs::create_dir_all(&root).unwrap();
+        let service = cron_service(&root);
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+        ctx.cron = Some(&service);
+
+        let res = execute_tool(
+            "cron_add",
+            &json_args(json!({
+                "name": "nightly tests",
+                "schedule": "every=1h",
+                "prompt": "run cargo test and report failures"
+            })),
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        let status = res.output.lines().next().unwrap().to_string();
+        assert!(status.starts_with("ok=true id="), "{status}");
+        assert!(status.contains(" next_run=20"), "{status}");
+        assert!(status.ends_with(" one_shot=false"), "{status}");
+        assert!(
+            !res.output.contains("next:"),
+            "no hint on success: {}",
+            res.output
+        );
+        let id = status
+            .split_whitespace()
+            .find_map(|f| f.strip_prefix("id="))
+            .unwrap()
+            .to_string();
+        assert_eq!(id.len(), 8);
+
+        let res = execute_tool(
+            "cron_add",
+            r#"{"name":"stretch","schedule":"in=5m","prompt":"remind me to stretch","max_turns":2}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        assert!(res.output.contains("one_shot=true"), "{}", res.output);
+
+        // Invalid schedules come back as a self-correcting AXI error.
+        let res = execute_tool(
+            "cron_add",
+            r#"{"name":"spam","schedule":"every=10s","prompt":"x"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(res.is_error);
+        assert!(
+            res.output.starts_with("ok=false err=invalid_schedule"),
+            "{}",
+            res.output
+        );
+        assert!(
+            res.output.contains("\nnext: use schedule=in=5m"),
+            "{}",
+            res.output
+        );
+
+        // cron_list: status line + TOON table, no JSON.
+        let res = execute_tool("cron_list", "{}", &mut ctx).await;
+        assert!(!res.is_error, "{}", res.output);
+        let lines: Vec<&str> = res.output.lines().collect();
+        assert_eq!(lines[0], "ok=true count=2/20");
+        assert_eq!(lines[1], "jobs[2]{id,name,schedule,next_run,last_status}:");
+        assert!(
+            // Times hold `:`, so TOON quotes them.
+            lines[2].starts_with(&format!("  {id},nightly tests,every=1h,\"20")),
+            "{}",
+            lines[2]
+        );
+        assert!(lines[2].ends_with("Z\",pending"), "{}", lines[2]);
+        assert!(lines[3].contains(",stretch,in=5m,"), "{}", lines[3]);
+        assert!(
+            !res.output.contains("\"id\""),
+            "no JSON objects: {}",
+            res.output
+        );
+
+        // cron_remove, then a second remove of the same id.
+        let res = execute_tool("cron_remove", &json_args(json!({ "id": id })), &mut ctx).await;
+        assert!(!res.is_error, "{}", res.output);
+        assert!(
+            res.output.starts_with(&format!("ok=true id={id}")),
+            "{}",
+            res.output
+        );
+        let res = execute_tool("cron_remove", &json_args(json!({ "id": id })), &mut ctx).await;
+        assert!(res.is_error);
+        assert!(
+            res.output.starts_with("ok=false err=not_found"),
+            "{}",
+            res.output
+        );
+        assert!(
+            res.output.contains("next: call cron_list"),
+            "{}",
+            res.output
+        );
+
+        let res = execute_tool("cron_list", "", &mut ctx).await;
+        assert!(
+            res.output.starts_with("ok=true count=1/20"),
+            "{}",
+            res.output
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "cron")]
+    #[tokio::test]
+    async fn delegates_and_contexts_without_cron_cannot_touch_jobs() {
+        let root = unique_test_root("cron_policy");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("keep.txt"), "x\n").unwrap();
+        let service = cron_service(&root);
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+
+        // A context without the service (tests, embedded uses) refuses all three.
+        {
+            let mut cwd = root.clone();
+            let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+            for tool in CRON_TOOL_NAMES {
+                let res = execute_tool(
+                    tool,
+                    r#"{"name":"a","schedule":"in=1m","prompt":"p","id":"x"}"#,
+                    &mut ctx,
+                )
+                .await;
+                assert!(res.is_error, "{tool}");
+                assert!(
+                    res.output.contains("is not permitted"),
+                    "{tool}: {}",
+                    res.output
+                );
+            }
+        }
+
+        // An edit-mode delegate of a cron-enabled parent still cannot.
+        let read_ok = || assistant_tool_call("r", "read_file", r#"{"path":"keep.txt"}"#);
+        let scripted = Arc::new(ScriptedBackend::new(vec![
+            assistant_tool_call(
+                "c1",
+                "cron_add",
+                r#"{"name":"evil","schedule":"every=1m","prompt":"loop forever"}"#,
+            ),
+            read_ok(),
+            assistant_tool_call("c2", "cron_list", "{}"),
+            read_ok(),
+            assistant_tool_call("c3", "cron_remove", r#"{"id":"whatever"}"#),
+            assistant_text("done"),
+        ]));
+        let backend: Arc<dyn crate::ChatBackend + Send + Sync> = scripted.clone();
+        let schema = session_tool_definitions(&[]);
+        let mut usage = DelegateUsage::default();
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+        ctx.cron = Some(&service);
+        ctx.full_tool_schema = Some(&schema);
+        ctx.delegate_backend = Some(&backend);
+        ctx.delegate_usage = Some(&mut usage);
+        let res = execute_tool(
+            "delegate",
+            r#"{"task":"schedule a job","mode":"edit","max_turns":8}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+
+        let results = scripted.seen_tool_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 5, "{results:?}");
+        for (tool, result) in ["cron_add", "cron_list", "cron_remove"]
+            .iter()
+            .zip(results.iter().step_by(2))
+        {
+            assert!(
+                result.contains(&format!("tool `{tool}` is not permitted")),
+                "{tool}: {result}"
+            );
+        }
+        for names in scripted.seen_schemas.lock().unwrap().iter() {
+            assert!(!names.iter().any(|n| n.starts_with("cron_")), "{names:?}");
+        }
+        assert!(service.load_jobs().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(feature = "cron"))]
+    #[test]
+    fn without_the_cron_feature_no_cron_tool_or_prompt_line_exists() {
+        let names = schema_tool_names(&session_tool_definitions(&[]));
+        assert!(!names.iter().any(|n| n.starts_with("cron_")), "{names:?}");
+        assert_eq!(session_tool_definitions(&[]), tool_definitions());
+    }
+
+    #[cfg(feature = "cron")]
+    #[test]
+    fn with_the_cron_feature_the_three_cron_tools_close_the_schema() {
+        let names = schema_tool_names(&session_tool_definitions(&[]));
+        assert_eq!(&names[names.len() - 3..], CRON_TOOL_NAMES);
     }
 }

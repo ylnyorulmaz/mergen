@@ -38,3 +38,16 @@ max_output_lines = 40
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 # env = { NODE_ENV = "production" }
 # timeout_secs = 30
+
+# Scheduled jobs and reminders (needs a binary built with `--features cron`).
+# Jobs are stored in .mergen/cron.json and run while `mergen --web` or
+# `mergen cron run` is up; every run is an isolated session with its own
+# turn and time budget. The webhook gets a JSON summary after each run
+# (`text`/`content` fields for Slack/Discord; Telegram reads `chat_id`
+# from the query string). The settings panel masks it.
+# [cron]
+# tick_secs = 15
+# max_jobs = 20
+# default_max_turns = 6
+# default_timeout_secs = 120
+# notify_webhook = "https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>"
