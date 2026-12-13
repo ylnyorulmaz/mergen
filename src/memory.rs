@@ -203,6 +203,33 @@ impl MemoryStore {
         Ok(results)
     }
 
+    /// Like [`recall`](Self::recall), plus the total number of matches (so a
+    /// caller can report `count=shown/total`).
+    pub fn recall_with_total(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<(Vec<MemoryEntry>, usize), String> {
+        let results = self.recall(query, limit)?;
+        if results.is_empty() {
+            return Ok((results, 0));
+        }
+        let tokens = tokenize_query(query);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "memory database lock poisoned".to_string())?;
+        // Count with the same expression `recall` settled on.
+        let and_total = count_fts_matches(&conn, &tokens.join(" AND "))?;
+        let total = if and_total > 0 {
+            and_total
+        } else {
+            count_fts_matches(&conn, &tokens.join(" OR "))?
+        };
+        let shown = results.len();
+        Ok((results, total.max(shown)))
+    }
+
     #[cfg(test)]
     pub fn create_checkpoint(&self, task: &str, step: &str) -> Result<i64, String> {
         self.create_checkpoint_with_worktree(task, step, None, None)
@@ -457,6 +484,16 @@ impl MemoryStore {
 fn normalize_skill_key(name: &str) -> &str {
     let trimmed = name.trim();
     trimmed.strip_suffix(".sh").unwrap_or(trimmed)
+}
+
+fn count_fts_matches(conn: &Connection, fts_expr: &str) -> Result<usize, String> {
+    conn.query_row(
+        "SELECT count(*) FROM memories WHERE memories MATCH ?1",
+        params![fts_expr],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|n| n.max(0) as usize)
+    .map_err(|e| format!("failed to count FTS5 matches: {e}"))
 }
 
 fn run_fts_query(

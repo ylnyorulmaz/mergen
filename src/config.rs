@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(crate) const DEFAULT_CONFIG_FILE: &str = "mergen.toml";
@@ -40,6 +41,81 @@ pub(crate) struct Config {
     pub(crate) soul_path: String,
     #[serde(default = "default_memory_path")]
     pub(crate) memory_path: String,
+    /// Context window of `model` in tokens, shown by the `[gauge ...]` line.
+    /// Defaults to [`DEFAULT_CONTEXT_WINDOW`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context_window: Option<u64>,
+    /// Optional USD prices used to estimate the session cost in the gauge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pricing: Option<PricingConfig>,
+    /// MCP servers (`[mcp.servers.<name>]`). Parsed and written back by every
+    /// build so the settings panel never drops the table, but only a binary
+    /// built with `--features mcp` starts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mcp: Option<McpConfig>,
+}
+
+/// The `[mcp]` table.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub(crate) struct McpConfig {
+    /// Servers by name; a `BTreeMap` keeps their order deterministic.
+    #[serde(default)]
+    pub(crate) servers: BTreeMap<String, McpServerConfig>,
+}
+
+/// One stdio MCP server (`[mcp.servers.<name>]`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub(crate) struct McpServerConfig {
+    /// Executable to spawn, e.g. `npx`.
+    pub(crate) command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) args: Vec<String>,
+    /// The only variables the server gets besides `PATH`, `HOME`, `LANG`
+    /// and `TMPDIR`; nothing else from Mergen's environment is inherited.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) env: BTreeMap<String, String>,
+    /// Timeout of `initialize`, `tools/list` and `tools/call` (default 30 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) timeout_secs: Option<u64>,
+}
+
+/// Context window assumed when `context_window` is not configured.
+pub(crate) const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
+
+/// Per-million-token USD prices for cost estimation (`[pricing]` table).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+pub(crate) struct PricingConfig {
+    /// Price of one million uncached input tokens.
+    #[serde(default)]
+    pub(crate) input_per_mtok: f64,
+    /// Price of one million cached input tokens; defaults to `input_per_mtok`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cached_input_per_mtok: Option<f64>,
+    /// Price of one million output tokens.
+    #[serde(default)]
+    pub(crate) output_per_mtok: f64,
+}
+
+impl PricingConfig {
+    /// Estimated USD cost of the given token totals.
+    pub(crate) fn cost_usd(&self, prompt: u64, cached: u64, completion: u64) -> f64 {
+        let cached = cached.min(prompt);
+        let uncached = prompt - cached;
+        let cached_price = self.cached_input_per_mtok.unwrap_or(self.input_per_mtok);
+        (uncached as f64 * self.input_per_mtok
+            + cached as f64 * cached_price
+            + completion as f64 * self.output_per_mtok)
+            / 1_000_000.0
+    }
+}
+
+impl Config {
+    /// The configured context window, or the default.
+    pub(crate) fn context_window_tokens(&self) -> u64 {
+        self.context_window
+            .filter(|w| *w > 0)
+            .unwrap_or(DEFAULT_CONTEXT_WINDOW)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -488,6 +564,9 @@ pub(crate) fn discover_and_load_config() -> Result<ResolvedConfig, String> {
             skills_dir: default_skills_dir(),
             soul_path: default_soul_path(),
             memory_path: default_memory_path(),
+            context_window: None,
+            pricing: None,
+            mcp: None,
         };
         return Ok(ResolvedConfig {
             db_path: resolve_path_relative_to(&base_dir, &cfg.db_path),
@@ -621,6 +700,9 @@ mod tests {
             skills_dir: String::new(),
             soul_path: String::new(),
             memory_path: String::new(),
+            context_window: None,
+            pricing: None,
+            mcp: None,
         };
 
         std::env::set_var("MERGEN_SUBAGENT_MODEL", "anthropic/claude-haiku");
@@ -636,5 +718,74 @@ mod tests {
         apply_env_overrides(&mut cfg);
         assert_eq!(cfg.subagent_model.as_deref(), Some("legacy/subagent"));
         std::env::remove_var("ZEROHERMES_SUBAGENT_MODEL");
+    }
+
+    #[test]
+    fn the_example_pricing_block_parses_and_survives_a_settings_round_trip() {
+        let example = include_str!("../mergen.toml.example");
+        let enabled = example
+            .lines()
+            .map(|line| {
+                for key in [
+                    "context_window",
+                    "[pricing]",
+                    "input_per_mtok",
+                    "cached_input_per_mtok",
+                    "output_per_mtok",
+                    "[mcp.servers.",
+                    "command =",
+                    "args =",
+                    "env =",
+                    "timeout_secs =",
+                ] {
+                    if let Some(rest) = line.strip_prefix("# ") {
+                        if rest.starts_with(key) {
+                            return rest.to_string();
+                        }
+                    }
+                }
+                line.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cfg: Config = toml::from_str(&enabled).expect("example with [pricing] enabled");
+        assert_eq!(cfg.context_window_tokens(), 200_000);
+        let pricing = cfg.pricing.expect("pricing table");
+        assert_eq!(pricing.cached_input_per_mtok, Some(0.07));
+        // 1M uncached input + 1M cached input + 1M output.
+        let cost = pricing.cost_usd(2_000_000, 1_000_000, 1_000_000);
+        assert!((cost - (0.27 + 0.07 + 1.10)).abs() < 1e-9, "{cost}");
+        // Cached tokens can never exceed the prompt total.
+        assert!((pricing.cost_usd(10, 50, 0) - 10.0 * 0.07 / 1e6).abs() < 1e-12);
+
+        // The settings panel rewrites the file through `toml` serialisation: the
+        // table must come back intact, and an absent table stays absent.
+        let written = toml::to_string_pretty(&cfg).unwrap();
+        let reparsed: Config = toml::from_str(&written).unwrap();
+        assert_eq!(reparsed.pricing, cfg.pricing);
+        assert_eq!(reparsed.context_window, Some(200_000));
+
+        // The `[mcp.servers.*]` example parses and survives the round trip,
+        // in every build: a binary without `--features mcp` must not drop it.
+        let servers = &cfg.mcp.as_ref().expect("mcp table").servers;
+        let fs = servers.get("filesystem").expect("filesystem server");
+        assert_eq!(fs.command, "npx");
+        assert_eq!(
+            fs.args,
+            ["-y", "@modelcontextprotocol/server-filesystem", "."]
+        );
+        assert_eq!(
+            fs.env.get("NODE_ENV").map(String::as_str),
+            Some("production")
+        );
+        assert_eq!(fs.timeout_secs, Some(30));
+        assert_eq!(reparsed.mcp, cfg.mcp);
+
+        let plain: Config = toml::from_str(example).unwrap();
+        assert!(plain.pricing.is_none());
+        assert_eq!(plain.context_window, None);
+        assert!(!toml::to_string_pretty(&plain).unwrap().contains("pricing"));
+        assert!(plain.mcp.is_none());
+        assert!(!toml::to_string_pretty(&plain).unwrap().contains("mcp"));
     }
 }

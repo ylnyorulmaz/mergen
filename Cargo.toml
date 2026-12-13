@@ -1,6 +1,6 @@
 [package]
 name = "mergen"
-version = "0.7.2"
+version = "0.9.0"
 edition = "2021"
 description = "Ultra-lightweight, single-binary Rust AI agent harness with token economy, two-tier SQLite FTS5 memory, self-evolving skills, in-process delegate sub-agents, optional embedded web UI, ACP v1 stdio support, and optional git worktree isolation."
 license = "MIT"
@@ -10,6 +10,9 @@ default = []
 # Embedded web UI (`--web`), opt-in: `cargo build --features web`. Without it
 # the binary is purely headless, with no web server code linked in at all.
 web = []
+# MCP client (`mcp_list` / `mcp_inspect` / `mcp_call` over stdio), opt-in:
+# `cargo build --features mcp`. Without it no MCP code is linked in.
+mcp = []
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "process", "fs", "time", "sync", "net"] }

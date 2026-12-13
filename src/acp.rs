@@ -43,11 +43,13 @@ impl AcpRuntime {
         client: Arc<dyn ChatBackend>,
         memory_store: Arc<MemoryStore>,
     ) -> Self {
+        let tools_schema =
+            tools::session_tool_definitions(&crate::configured_mcp_servers(&resolved.cfg));
         Self {
             resolved,
             client,
             memory_store,
-            tools_schema: tools::tool_definitions(),
+            tools_schema,
             delegate_backend: None,
         }
     }
@@ -69,6 +71,11 @@ struct SessionState {
     planning_dir: PathBuf,
     messages: Vec<ChatMessage>,
     telemetry: SessionTelemetry,
+    /// File versions the agent has seen, for `edit_file`'s stale check.
+    files: crate::tools::FileTracker,
+    /// MCP servers of this session, started lazily in its `cwd` and stopped
+    /// on `/reset` or when the session is dropped.
+    mcp: crate::SessionMcp,
 }
 
 struct PromptJob {
@@ -274,12 +281,14 @@ fn handle_session_new(
     let planning_dir = cwd.join(DEFAULT_PLANNING_DIR);
 
     let session_id = generate_session_id();
+    let mcp = crate::SessionMcp::from_config(&runtime.resolved.cfg, &cwd);
     let system_prompt = build_fixed_system_prompt(
         &runtime.resolved.soul_path,
         &runtime.resolved.memory_path,
         &runtime.resolved.skills_dir,
         &cwd,
         runtime.resolved.home_dir.as_deref(),
+        &mcp.server_names(),
     );
 
     let state = SessionState {
@@ -289,6 +298,8 @@ fn handle_session_new(
         planning_dir,
         messages: vec![system_chat_message(system_prompt)],
         telemetry: SessionTelemetry::default(),
+        files: crate::tools::FileTracker::default(),
+        mcp,
     };
 
     let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<PromptJob>();
@@ -437,7 +448,13 @@ async fn process_prompt_job(
 
     match trimmed {
         "/stats" => {
-            let stats = session.telemetry.format_stats_with_delegate();
+            let stats = format!(
+                "{}\n{}",
+                session.telemetry.format_stats_with_delegate(),
+                session
+                    .telemetry
+                    .format_cost_and_time(runtime.resolved.cfg.pricing.as_ref())
+            );
             let _ = out_tx.send(agent_message_chunk(&session.id, &stats));
             let _ = out_tx.send(jsonrpc_result(
                 job.request_id,
@@ -499,13 +516,17 @@ async fn process_prompt_job(
                 &runtime.resolved.skills_dir,
                 &session.base_cwd,
                 runtime.resolved.home_dir.as_deref(),
+                &session.mcp.server_names(),
             );
             session.messages.clear();
             session.messages.push(system_chat_message(fresh_prefix));
             session.cwd = session.base_cwd.clone();
+            session.telemetry.reset();
+            session.files.clear();
+            session.mcp.shutdown_all().await;
             let _ = out_tx.send(agent_message_chunk(
                 &session.id,
-                "Conversation cleared and fixed system prompt rebuilt.",
+                "Conversation cleared, fixed system prompt rebuilt and telemetry zeroed.",
             ));
             let _ = out_tx.send(jsonrpc_result(
                 job.request_id,
@@ -576,6 +597,7 @@ async fn run_prompt_with_engine(
     out_tx: &mpsc::UnboundedSender<Value>,
 ) {
     let mut delegate_usage = crate::delegate::DelegateUsage::default();
+    let gauge = crate::gauge::GaugeContext::new(&session.telemetry, &runtime.resolved.cfg);
     let mut tool_ctx = ToolContext {
         memory: &runtime.memory_store,
         skills_dir: &runtime.resolved.skills_dir,
@@ -590,6 +612,8 @@ async fn run_prompt_with_engine(
         delegate_usage: Some(&mut delegate_usage),
         allowed_tools: None,
         depth: 0,
+        file_tracker: Some(&session.files),
+        mcp: Some(&session.mcp),
     };
 
     let mut observer = AcpTurnObserver::new(session.id.clone(), out_tx.clone());
@@ -603,6 +627,7 @@ async fn run_prompt_with_engine(
             user_input: prompt_text,
             max_iterations: runtime.resolved.cfg.max_tool_iterations,
             session_id: Some(&session.id),
+            gauge: Some(&gauge),
         },
         &mut session.telemetry,
         &mut observer,
@@ -611,12 +636,7 @@ async fn run_prompt_with_engine(
     .await;
 
     // Merge the delegate sub-agent's usage into the session telemetry.
-    session.telemetry.add_delegate_usage(
-        delegate_usage.prompt_tokens,
-        delegate_usage.cached_tokens,
-        delegate_usage.completion_tokens,
-        delegate_usage.turns,
-    );
+    session.telemetry.add_delegate_usage(&delegate_usage);
 
     match turn_result {
         Ok(TurnOutcome::Cancelled) => {
@@ -1016,6 +1036,9 @@ mod tests {
             skills_dir: skills_dir.to_string_lossy().to_string(),
             soul_path: soul_path.to_string_lossy().to_string(),
             memory_path: memory_path.to_string_lossy().to_string(),
+            context_window: None,
+            pricing: None,
+            mcp: None,
         };
         let resolved = ResolvedConfig {
             cfg,
@@ -1401,6 +1424,7 @@ mod tests {
                     prompt_tokens_details: Some(PromptTokensDetails { cached_tokens: 300 }),
                     cached_tokens: None,
                     cache_read_input_tokens: None,
+                    cost: None,
                 }),
             ),
             (
@@ -1417,6 +1441,7 @@ mod tests {
                     prompt_tokens_details: Some(PromptTokensDetails { cached_tokens: 500 }),
                     cached_tokens: None,
                     cache_read_input_tokens: None,
+                    cost: None,
                 }),
             ),
         ]));
@@ -1764,6 +1789,9 @@ mod tests {
             skills_dir: skills_dir.to_string_lossy().to_string(),
             soul_path: soul_path.to_string_lossy().to_string(),
             memory_path: memory_path.to_string_lossy().to_string(),
+            context_window: None,
+            pricing: None,
+            mcp: None,
         };
         let resolved = ResolvedConfig {
             cfg,
@@ -1934,6 +1962,7 @@ mod tests {
                     prompt_tokens_details: Some(PromptTokensDetails { cached_tokens: 200 }),
                     cached_tokens: None,
                     cache_read_input_tokens: None,
+                    cost: None,
                 }),
             ),
             (
@@ -1950,6 +1979,7 @@ mod tests {
                     prompt_tokens_details: Some(PromptTokensDetails { cached_tokens: 450 }),
                     cached_tokens: None,
                     cache_read_input_tokens: None,
+                    cost: None,
                 }),
             ),
         ]));
@@ -1969,6 +1999,7 @@ mod tests {
                 prompt_tokens_details: Some(PromptTokensDetails { cached_tokens: 100 }),
                 cached_tokens: None,
                 cache_read_input_tokens: None,
+                cost: None,
             }),
         )]));
 

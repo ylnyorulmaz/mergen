@@ -12,7 +12,7 @@ Most agent frameworks trade away speed, cost efficiency, and inspectability for 
   - **Cache-Friendly Fixed Prefix:** `SOUL.md`, `MEMORY.md`, and a deterministic 1-line-per-skill index (with no volatile timestamps or usage counters) are assembled once at the top of the system prompt, keeping LLM prompt caching intact across Reason → Act → Observe iterations.
   - **Prompt Cache Telemetry:** Parses `prompt_tokens`, `completion_tokens`, and cached input tokens (`prompt_tokens_details.cached_tokens`, `cached_tokens`, or `cache_read_input_tokens`) from OpenAI-compatible responses, prints `[telemetry] in: <prompt> (cached: <cached>) | out: <completion> | turns: <n>` after each turn, and tracks cumulative session stats via `/stats`.
   - **Batch-First Exploration:** Agent identity instructs batching inspection commands to cut round-trips.
-  - **Output Clipping & Offloading:** `bash_exec` automatically offloads outputs exceeding `max_output_lines` (default `40`) or `4000` chars to a temp file and returns only the first 15 lines, last 15 lines, and the temp file path.
+  - **Output Clipping & Log Digests:** when `bash_exec` output exceeds `max_output_lines` (default `40`) or `max_output_chars` (default `4000`), the full log is saved under `.mergen/logs/` and only a digest (error blocks first, then the tail) is returned (see v0.8 below).
 - **Transparent Two-Tier Memory:**
   - **Hot Memory (`MEMORY.md`):** Human-editable Markdown capped at ~60 lines, always loaded in the fixed prompt prefix.
   - **Cold Memory (`state.db` FTS5):** Full-text searchable `memories(topic, fact, created_at)` virtual table accessed on demand via `remember` and `recall`.
@@ -43,6 +43,15 @@ Most agent frameworks trade away speed, cost efficiency, and inspectability for 
   - **No secrets in child processes.** `bash_exec` removes provider API keys (`*_API_KEY`, the configured `api_key_env`) and `MERGEN_WEB_TOKEN` from the environment of the shell it spawns.
   - **Resilient LLM client.** `429`, `408`, `5xx` and network failures are retried up to 4 attempts with jittered exponential backoff (honoring `Retry-After`, capped at 30 s); `400`/`401`/`403` and other client errors are never retried. Connecting may take at most 15 s and the response may go silent for at most 120 s, so long generations are not cut off.
 
+- **AXI tool envelope & fuel gauge (v0.8):**
+  - **One envelope for every tool.** A result has three layers: a status line (`ok=true exit=0 dur=1.2s lines=18`, `ok=true count=3/47`, `ok=false err=stale_file path=src/lib.rs`), a compact body, and a `next:` hint that appears only when data was clipped or an error occurred (`next: call read_file path=src/lib.rs`).
+  - **Log digests.** Long `bash_exec` output (e.g. a failing `cargo test`) is reduced to its line-numbered error blocks (`error[...]`, `panicked at`, `FAILED`, `npm ERR!`, ...) plus the last lines, while the full log goes to `.mergen/logs/<kind>-<ts>-<pid>-<seq>.log` (the newest 100 are kept, and `.mergen/` gets its own `.gitignore`). The `next:` hint gives the exact `read_file` line range to open if the digest is not enough.
+  - **TOON tables.** List-shaped results (`recall`, the alternatives offered for an unknown skill or playbook) use `name[N]{col1,col2}:` followed by one comma-separated row per line instead of JSON arrays; values with commas, quotes, colons, brackets or edge whitespace are quoted.
+  - **Stale-file guard.** `read_file`, `write_file` and `edit_file` record each file's mtime and size. If a file changed on disk since Mergen last saw it (a formatter, another editor, a `bash_exec` command), `edit_file` refuses with `err=stale_file` and `next: call read_file path=...` instead of patching outdated text.
+  - **Fuel gauge.** The last line of every tool result is `[gauge turn=6 ctx=42.1k/200k(21%) cache=78% cost=$0.04 elapsed=48s]`: LLM calls so far, the latest context size against `context_window` (default 200k), the session's cache hit ratio, the estimated cost and the active (non-idle) time. The gauge rides only on `tool` messages, which are append-only history, so the system prompt prefix stays byte-for-byte identical across turns and prompt caching is untouched. Delegate sub-agents get no gauge.
+  - **Cost.** With a `[pricing]` table in `mergen.toml` (USD per million input, cached input and output tokens), cost is computed from the token totals, delegates included. Without it, the provider-reported `usage.cost` (e.g. OpenRouter) is summed. If neither is available, it shows `cost=n/a`.
+  - **`/reset` clears everything.** In the CLI, ACP and the web UI, `/reset` now also zeroes every telemetry counter (tokens, cache hits, turns, delegate turns, cost, active time) and forgets the stale-file stamps. The web TELEMETRY card shows the zeroed values as soon as the reply arrives.
+
 ## Architecture
 
 ```text
@@ -59,7 +68,10 @@ mergen/
     ├── acp.rs               # ACP v1 stdio JSON-RPC 2.0 server (sessions, slash commands, tool_call updates, cancel)
     ├── memory.rs            # MEMORY.md reader + SQLite WAL/FTS5 memories, checkpoints (with worktree migration) & skill_usage store
     ├── skills.rs            # 1-line skill indexer, usage-annotated /skills formatter, sanitized save_skill (bash -n)
-    ├── tools.rs             # CWD-scoped tool schemas & executors (bash/file/memory/skills/checkpoints) + safety guard + clipping
+    ├── tools.rs             # CWD-scoped tool schemas & executors (bash/file/memory/skills/checkpoints) + safety guard + log digests
+    ├── axi.rs               # AXI envelope (status line / body / next hint), TOON tables, log digests
+    ├── gauge.rs             # FuelGauge telemetry line appended to tool results
+    ├── mcp.rs               # (--features mcp) stdio JSON-RPC MCP client: lazy spawn, env isolation, timeouts
     └── worktree.rs          # Optional Git worktree manager (sanitized mergen/* branches, summaries, safe cleanup)
 ```
 
@@ -83,13 +95,13 @@ mergen/
    ```
 
 3. **Interactive Commands:**
-   - `/stats` — Display cumulative session token usage, cache hit ratio, and total LLM turns
+   - `/stats` — Display cumulative session token usage, cache hit ratio, total LLM turns, estimated cost and active time
    - `/resume` — Load the latest `in_progress` checkpoint + `task_plan.md` into the user turn (system prompt prefix untouched) and automatically re-attach the session's `cwd` to its Git worktree if present
    - `/skills` — Print the `skills/` index alongside per-skill usage counts (e.g. `check_disk.sh (uses: 3) — ...`)
    - `/checkpoints` — Show recent task checkpoints from `state.db` (including attached `mergen/*` worktree branch when used)
    - `/worktrees` — List active `mergen/*` Git worktrees with branch name and path
    - `/worktree-clean <path-or-branch> [--force]` — Safely remove a finished or discarded `mergen/*` worktree (refuses dirty worktrees unless `--force` is passed; never touches `main`/`master`)
-   - `/reset` — Clear conversation history, reset `cwd` to the base workspace, and rebuild the fixed system prompt
+   - `/reset` — Clear conversation history, reset `cwd` to the base workspace, rebuild the fixed system prompt and zero all session telemetry
    - `/exit` or `/quit` — Exit the CLI
 
 ## Embedded Web UI (v0.7, optional)
@@ -152,6 +164,50 @@ A malformed `raw_config` is rejected with `400` and the file is left untouched. 
 cargo build --release                 # headless
 cargo build --release --features web  # with the embedded web UI
 ```
+
+## MCP Servers (v0.9, optional)
+
+Mergen can use tools from [Model Context Protocol](https://modelcontextprotocol.io) servers over stdio. Like the web UI, the client is opt-in at compile time and adds no crate (it uses the existing `tokio` and `serde_json`):
+
+```bash
+cargo build --release --features mcp        # headless + MCP
+cargo build --release --features web,mcp    # web UI + MCP
+```
+
+Declare servers in `mergen.toml`:
+
+```toml
+[mcp.servers.filesystem]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+env = { NODE_ENV = "production" }
+timeout_secs = 30
+```
+
+**Lazy discovery, zero idle cost.** Server tools are never put into the tool schema or the system prompt. With at least one server configured the model gets three fixed meta-tools, plus a single static line at the end of the system prompt (`Configured MCP servers (lazy): filesystem. Use mcp_list -> mcp_inspect -> mcp_call.`). With no server configured, neither the tools nor the line exist.
+
+| Tool | What it returns |
+|---|---|
+| `mcp_list(server?)` | `ok=true servers=1 tools=14` + a TOON table `tools[14]{server,name,description}:` with one-line descriptions, then `next: call mcp_inspect ...` |
+| `mcp_inspect(server, tool)` | the description and `inputSchema` of that one tool only |
+| `mcp_call(server, tool, arguments?)` | the `content` blocks (text verbatim, images/resources as one-line summaries) in the AXI envelope; long output is digested like `bash_exec`, with the full text in `.mergen/logs/mcp-<server>-<tool>-….log` |
+
+Because the system prompt only ever names the servers, the prefix stays byte-for-byte identical across turns and the prompt cache keeps hitting, however many tools the servers expose.
+
+**Process model and safety.**
+- **Lazy start.** A server is spawned in the workspace root on its first use, and `initialize` / `notifications/initialized` run then. Tool lists are cached until `/reset` or a `notifications/tools/list_changed`.
+- **Environment isolation.** The child starts from an empty environment and only gets `PATH`, `HOME`, `LANG`, `TMPDIR` and its own `env` table. LLM API keys and `MERGEN_WEB_TOKEN` never reach it.
+- **Timeouts and crashes.**
+  - `initialize`, `tools/list` and `tools/call` each run under `timeout_secs` (default 30).
+  - A timeout returns `err=mcp_timeout` and stops the server.
+  - A crash returns `err=mcp_process_exited` with the exit code and the tail of the server's stderr.
+  - Either way, the next call starts the server afresh, at most 3 times per session; after that, fix the config and `/reset`.
+  - Messages are capped at 16 MiB.
+- **Clean shutdown.** `/reset` (CLI, web, ACP) and the end of a session close the servers' stdin and kill whatever is still running.
+- **No MCP for sub-agents.** `delegate` sub-agents never see the meta-tools, and the dispatcher refuses them in any context without MCP access.
+- **Secrets in the settings panel.** Credential-like `env` values (`*TOKEN*`, `*KEY*`, `*SECRET*`, …) are masked in the web raw config editor, and saving the masked text keeps the stored values.
+
+The `[mcp]` table is parsed and preserved by every build, so saving settings from a binary without `--features mcp` never drops it. Such a binary prints one warning and ignores the servers.
 
 ## Git Worktree Isolation Workflow (v0.4)
 

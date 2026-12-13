@@ -1,3 +1,4 @@
+use crate::axi::{self, Envelope};
 use crate::delegate::{self, DelegateArgs, DelegateUsage};
 use crate::memory::MemoryStore;
 use crate::playbooks;
@@ -5,21 +6,26 @@ use crate::skills;
 use crate::worktree;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-const HEAD_PREVIEW_LINES: usize = 15;
-const TAIL_PREVIEW_LINES: usize = 15;
 const MAX_PREVIEW_LINE_CHARS: usize = 240;
 const DEFAULT_BASH_TIMEOUT_SECS: u64 = 60;
 const MAX_BASH_TIMEOUT_SECS: u64 = 300;
 const MAX_DIFF_PREVIEW_LINES: usize = 20;
 
+/// Where full logs of clipped tool output are kept, relative to the workspace.
+pub(crate) const LOG_DIR: &str = ".mergen/logs";
+/// Logs kept in [`LOG_DIR`]; older ones are pruned.
+const MAX_LOG_FILES: usize = 100;
+
 static OFFLOAD_COUNTER: AtomicU64 = AtomicU64::new(0);
+static LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
 static EDIT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub struct ToolContext<'a> {
@@ -47,6 +53,68 @@ pub struct ToolContext<'a> {
     pub allowed_tools: Option<&'a [&'a str]>,
     /// Sub-agent nesting depth: 0 for the main agent, 1 inside a delegate.
     pub depth: u8,
+    /// Remembers the on-disk state of files the agent read or wrote, so
+    /// `edit_file` can refuse to patch a file that changed since. `None`
+    /// disables the check.
+    pub file_tracker: Option<&'a FileTracker>,
+    /// MCP servers reachable from this context. `None` (delegates, tests)
+    /// makes every MCP tool fail before anything is spawned.
+    pub mcp: Option<&'a crate::SessionMcp>,
+}
+
+/// Size and modification time of a file at the moment the agent saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
+
+/// Session-wide record of which file versions the agent has seen.
+///
+/// `read_file`, `write_file` and `edit_file` record the file's stamp; before
+/// patching, `edit_file` compares the stamp with the disk. A mismatch means
+/// something else (a formatter, a build script, the user) changed the file,
+/// so `old_text` may be based on stale content.
+#[derive(Debug, Default)]
+pub struct FileTracker {
+    seen: Mutex<HashMap<PathBuf, FileStamp>>,
+}
+
+impl FileTracker {
+    /// Records the current on-disk state of `path` (a canonical path).
+    pub(crate) fn record(&self, path: &Path) {
+        if let (Some(stamp), Ok(mut seen)) = (FileStamp::of(path), self.seen.lock()) {
+            seen.insert(path.to_path_buf(), stamp);
+        }
+    }
+
+    /// True when `path` was seen before and has changed on disk since.
+    pub(crate) fn is_stale(&self, path: &Path) -> bool {
+        let Ok(seen) = self.seen.lock() else {
+            return false;
+        };
+        match seen.get(path) {
+            Some(stamp) => FileStamp::of(path) != Some(*stamp),
+            None => false,
+        }
+    }
+
+    /// Forgets everything (used by `/reset`).
+    pub(crate) fn clear(&self) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.clear();
+        }
+    }
 }
 
 /// Environment variables that are always removed from `bash_exec` children.
@@ -113,6 +181,84 @@ fn scrub_sensitive_env(cmd: &mut Command) {
 pub struct ToolExecution {
     pub output: String,
     pub is_error: bool,
+}
+
+/// The MCP meta-tools. They exist only with `--features mcp`, but the policy
+/// check refuses them by name in every build.
+pub(crate) const MCP_TOOL_NAMES: &[&str] = &["mcp_list", "mcp_inspect", "mcp_call"];
+
+/// The tool schema of a session: the built-in tools plus, with `--features
+/// mcp` and at least one configured server, the three MCP meta-tools. With
+/// no server the schema is exactly [`tool_definitions`], so MCP costs no
+/// tokens at all.
+#[cfg(feature = "mcp")]
+pub fn session_tool_definitions(mcp_servers: &[String]) -> Value {
+    let mut tools = tool_definitions();
+    if !mcp_servers.is_empty() {
+        if let Value::Array(list) = &mut tools {
+            list.extend(mcp_tool_definitions());
+        }
+    }
+    tools
+}
+
+/// The tool schema of a session. Built without `--features mcp`, it is
+/// always exactly [`tool_definitions`].
+#[cfg(not(feature = "mcp"))]
+pub fn session_tool_definitions(_mcp_servers: &[String]) -> Value {
+    tool_definitions()
+}
+
+/// Schemas of `mcp_list`, `mcp_inspect` and `mcp_call`. Server tools are
+/// never listed here: the model discovers them on demand.
+#[cfg(feature = "mcp")]
+fn mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp_list",
+                "description": "List the tools of a configured MCP server (or of all servers) as a compact table of name and one-line description. Servers start on first use.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": { "type": "string", "description": "Server name; omit to list every configured server." }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp_inspect",
+                "description": "Show the input schema of one MCP tool. Call it before mcp_call.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": { "type": "string" },
+                        "tool": { "type": "string" }
+                    },
+                    "required": ["server", "tool"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp_call",
+                "description": "Call an MCP tool with arguments matching its input schema. Long output is digested and the full text saved under .mergen/logs/.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": { "type": "string" },
+                        "tool": { "type": "string" },
+                        "arguments": { "type": "object", "description": "Arguments for the tool (default {})." }
+                    },
+                    "required": ["server", "tool"]
+                }
+            }
+        }),
+    ]
 }
 
 /// OpenAI-compatible function tool definitions exposed to the model.
@@ -491,88 +637,71 @@ async fn execute_tool_dispatch(
     args_json: &str,
     ctx: &mut ToolContext<'_>,
 ) -> ToolExecution {
-    if let Err(reason) = check_tool_policy(name, ctx) {
-        return ToolExecution {
-            output: format!("ERROR: {reason}"),
-            is_error: true,
-        };
-    }
-
-    if name == "bash_exec" {
-        return match serde_json::from_str::<BashExecArgs>(args_json) {
-            Ok(args) => match run_bash_exec(args, ctx).await {
-                Ok(exec) => exec,
-                Err(err) => ToolExecution {
-                    output: format!("ERROR: {err}"),
-                    is_error: true,
-                },
-            },
-            Err(e) => ToolExecution {
-                output: format!("ERROR: invalid arguments for bash_exec: {e}"),
-                is_error: true,
-            },
-        };
-    }
-
-    let result = match name {
-        "read_file" => match serde_json::from_str::<ReadFileArgs>(args_json) {
-            Ok(args) => run_read_file(args, ctx).await,
-            Err(e) => Err(format!("invalid arguments for read_file: {e}")),
-        },
-        "write_file" => match serde_json::from_str::<WriteFileArgs>(args_json) {
-            Ok(args) => run_write_file(args, ctx).await,
-            Err(e) => Err(format!("invalid arguments for write_file: {e}")),
-        },
-        "edit_file" => match serde_json::from_str::<EditFileArgs>(args_json) {
-            Ok(args) => run_edit_file(args, ctx).await,
-            Err(e) => Err(format!("invalid arguments for edit_file: {e}")),
-        },
-        "remember" => match serde_json::from_str::<RememberArgs>(args_json) {
-            Ok(args) => ctx.memory.remember(&args.topic, &args.fact),
-            Err(e) => Err(format!("invalid arguments for remember: {e}")),
-        },
-        "recall" => match serde_json::from_str::<RecallArgs>(args_json) {
-            Ok(args) => run_recall(args, ctx),
-            Err(e) => Err(format!("invalid arguments for recall: {e}")),
-        },
-        "save_skill" => match serde_json::from_str::<SaveSkillArgs>(args_json) {
-            Ok(args) => {
-                skills::save_skill(ctx.skills_dir, &args.name, &args.description, &args.script)
-            }
-            Err(e) => Err(format!("invalid arguments for save_skill: {e}")),
-        },
-        "read_skill" => match serde_json::from_str::<ReadSkillArgs>(args_json) {
-            Ok(args) => run_read_skill(args, ctx),
-            Err(e) => Err(format!("invalid arguments for read_skill: {e}")),
-        },
-        "load_skill" => match serde_json::from_str::<LoadSkillArgs>(args_json) {
-            Ok(args) => run_load_skill(args, ctx),
-            Err(e) => Err(format!("invalid arguments for load_skill: {e}")),
-        },
-        "delegate" => match serde_json::from_str::<DelegateArgs>(args_json) {
-            Ok(args) => run_delegate(args, ctx).await,
-            Err(e) => Err(format!("invalid arguments for delegate: {e}")),
-        },
-        "checkpoint_start" => match serde_json::from_str::<CheckpointStartArgs>(args_json) {
-            Ok(args) => run_checkpoint_start(args, ctx).await,
-            Err(e) => Err(format!("invalid arguments for checkpoint_start: {e}")),
-        },
-        "checkpoint_update" => match serde_json::from_str::<CheckpointUpdateArgs>(args_json) {
-            Ok(args) => run_checkpoint_update(args, ctx).await,
-            Err(e) => Err(format!("invalid arguments for checkpoint_update: {e}")),
-        },
-        other => Err(format!("unknown tool `{other}`")),
+    let envelope = match dispatch_envelope(name, args_json, ctx).await {
+        Ok(envelope) | Err(envelope) => envelope,
     };
+    ToolExecution {
+        is_error: !envelope.ok,
+        output: envelope.render(),
+    }
+}
 
-    match result {
-        Ok(output) => ToolExecution {
-            output,
-            is_error: false,
-        },
-        Err(err) => ToolExecution {
-            output: format!("ERROR: {err}"),
-            is_error: true,
-        },
+/// Parses a tool's JSON arguments.
+fn parse_args<T: serde::de::DeserializeOwned>(tool: &str, args_json: &str) -> Result<T, Envelope> {
+    serde_json::from_str::<T>(args_json)
+        .map_err(|e| Envelope::from_error_message(format!("invalid arguments for {tool}: {e}")))
+}
+
+/// Wraps a plain-text tool result in the AXI envelope.
+fn plain(result: Result<String, String>) -> Result<Envelope, Envelope> {
+    result.map(Envelope::ok).map_err(Envelope::from)
+}
+
+/// Runs a tool and returns its AXI envelope (`Err` for a failed call).
+async fn dispatch_envelope(
+    name: &str,
+    args_json: &str,
+    ctx: &mut ToolContext<'_>,
+) -> Result<Envelope, Envelope> {
+    if let Err(reason) = check_tool_policy(name, ctx) {
+        return Err(Envelope::from_error_message(reason).field("tool", name));
+    }
+
+    match name {
+        "bash_exec" => run_bash_exec(parse_args(name, args_json)?, ctx).await,
+        "read_file" => run_read_file(parse_args(name, args_json)?, ctx).await,
+        "write_file" => run_write_file(parse_args(name, args_json)?, ctx).await,
+        "edit_file" => run_edit_file(parse_args(name, args_json)?, ctx).await,
+        "remember" => {
+            let args: RememberArgs = parse_args(name, args_json)?;
+            plain(ctx.memory.remember(&args.topic, &args.fact))
+        }
+        "recall" => run_recall(parse_args(name, args_json)?, ctx),
+        "save_skill" => {
+            let args: SaveSkillArgs = parse_args(name, args_json)?;
+            plain(skills::save_skill(
+                ctx.skills_dir,
+                &args.name,
+                &args.description,
+                &args.script,
+            ))
+        }
+        "read_skill" => run_read_skill(parse_args(name, args_json)?, ctx),
+        "load_skill" => run_load_skill(parse_args(name, args_json)?, ctx),
+        "delegate" => plain(run_delegate(parse_args(name, args_json)?, ctx).await),
+        "checkpoint_start" => plain(run_checkpoint_start(parse_args(name, args_json)?, ctx).await),
+        "checkpoint_update" => {
+            plain(run_checkpoint_update(parse_args(name, args_json)?, ctx).await)
+        }
+        #[cfg(feature = "mcp")]
+        "mcp_list" => run_mcp_list(parse_args(name, args_json)?, ctx).await,
+        #[cfg(feature = "mcp")]
+        "mcp_inspect" => run_mcp_inspect(parse_args(name, args_json)?, ctx).await,
+        #[cfg(feature = "mcp")]
+        "mcp_call" => run_mcp_call(parse_args(name, args_json)?, ctx).await,
+        other => Err(Envelope::from_error_message(format!(
+            "unknown tool `{other}`"
+        ))),
     }
 }
 
@@ -585,6 +714,11 @@ fn check_tool_policy(name: &str, ctx: &ToolContext<'_>) -> Result<(), String> {
                 allowed.join(", ")
             ));
         }
+    }
+    if MCP_TOOL_NAMES.contains(&name) && ctx.mcp.is_none() {
+        return Err(format!(
+            "tool `{name}` is not permitted in this context: MCP servers are only reachable from the main agent"
+        ));
     }
     if name == "delegate" && ctx.depth >= delegate::MAX_DELEGATE_DEPTH {
         return Err(format!(
@@ -758,7 +892,7 @@ fn collapse_whitespace(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<ToolExecution, String> {
+async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<Envelope, Envelope> {
     check_safety_guard(&args.command)?;
 
     let timeout_secs = args
@@ -775,25 +909,24 @@ async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<Tool
     // API keys and the web token must never reach a model-controlled shell.
     scrub_sensitive_env(&mut child);
 
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.output())
-        .await
-        .map_err(|_| format!("command timed out after {timeout_secs}s"))?
-        .map_err(|e| format!("failed to spawn bash: {e}"))?;
+    let started = Instant::now();
+    let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.output()).await
+    {
+        Ok(result) => result.map_err(|e| format!("failed to spawn bash: {e}"))?,
+        Err(_) => {
+            return Err(Envelope::error(
+                "timeout",
+                format!("command timed out after {timeout_secs}s"),
+            )
+            .field("dur", format_duration(started.elapsed()))
+            .with_next("narrow the command or raise `timeout_secs`"));
+        }
+    };
+    let duration = started.elapsed();
 
-    let is_error = !output.status.success();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-
-    let mut combined = String::new();
-    if is_error {
-        let code = output
-            .status
-            .code()
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "signal".to_string());
-        combined.push_str(&format!("[exit_code={code}]\n"));
-    }
-    combined.push_str(&stdout);
+    let mut combined = stdout.into_owned();
     if !stderr.is_empty() {
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');
@@ -802,71 +935,168 @@ async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<Tool
         combined.push_str(&stderr);
     }
 
+    let exit = output
+        .status
+        .code()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "signal".to_string());
+    let total_lines = combined.lines().count();
+    let mut envelope = Envelope::ok("")
+        .field("exit", exit)
+        .field("dur", format_duration(duration))
+        .field("lines", total_lines);
+    envelope.ok = output.status.success();
+
     if combined.trim().is_empty() {
-        return Ok(ToolExecution {
-            output: "(no output)".to_string(),
-            is_error,
-        });
+        envelope.body = "(no output)".to_string();
+    } else if total_lines <= ctx.max_output_lines
+        && combined.chars().count() <= ctx.max_output_chars
+    {
+        envelope.body = combined;
+    } else {
+        // Long build/test output: keep the error blocks and the summary,
+        // and save the full log for targeted reads.
+        envelope = attach_digest(envelope, ctx, "bash", &combined);
     }
 
-    let rendered = clip_or_offload_output(&combined, ctx.max_output_lines, ctx.max_output_chars)?;
-    Ok(ToolExecution {
-        output: rendered,
-        is_error,
+    if envelope.ok {
+        Ok(envelope)
+    } else {
+        Err(envelope)
+    }
+}
+
+/// `0.3s`, `4.2s`, `75.0s`.
+/// Puts the digest of a long output into the envelope body and saves the
+/// full text under `.mergen/logs/<kind>-…`, with a `next:` hint pointing at
+/// the most relevant line range. Shared by `bash_exec` and `mcp_call`.
+fn attach_digest(
+    mut envelope: Envelope,
+    ctx: &ToolContext<'_>,
+    kind: &str,
+    text: &str,
+) -> Envelope {
+    let digest = axi::digest_log(text, ctx.max_output_lines);
+    envelope.body = digest.body;
+    envelope = envelope.field("clipped", true);
+    match save_log(ctx, kind, text) {
+        Ok(log) => envelope.field("log", &log).with_next(format!(
+            "read_file path={log} start_line={} end_line={} only if the excerpt above is not enough",
+            digest.focus.0, digest.focus.1
+        )),
+        Err(err) => {
+            envelope
+                .body
+                .push_str(&format!("\n(full log could not be saved: {err})"));
+            envelope
+        }
+    }
+}
+
+fn format_duration(duration: Duration) -> String {
+    format!("{:.1}s", duration.as_secs_f64())
+}
+
+/// Saves `content` under `<workspace>/.mergen/logs/` and returns the path as
+/// the model should pass it to `read_file` (relative to the cwd when
+/// possible). Falls back to the temp dir if the workspace is not writable.
+fn save_log(ctx: &ToolContext<'_>, kind: &str, content: &str) -> Result<String, String> {
+    let dir = ctx.workspace_root.join(LOG_DIR);
+    let path = match write_log_file(&dir, kind, content) {
+        Ok(path) => path,
+        Err(_) => offload_to_temp_file(content)?,
+    };
+    Ok(match path.strip_prefix(ctx.cwd.as_path()) {
+        Ok(relative) => relative.display().to_string(),
+        Err(_) => path.display().to_string(),
     })
 }
 
-/// Clips stdout+stderr when it exceeds `max_lines` (default 40) or `max_chars` (default 4000):
-/// writes full output to a temp file and returns only the first 15 lines, last 15 lines, and path.
-pub fn clip_or_offload_output(
-    output: &str,
+fn write_log_file(dir: &Path, kind: &str, content: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    // Keep the logs out of `git status`: `.mergen/.gitignore` ignores the
+    // whole directory, itself included.
+    if let Some(mergen_dir) = dir.parent() {
+        let ignore = mergen_dir.join(".gitignore");
+        if !ignore.exists() {
+            let _ = std::fs::write(&ignore, "*\n");
+        }
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let seq = LOG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(
+        "{kind}-{ts:010}-{}-{seq:06}.log",
+        std::process::id()
+    ));
+    std::fs::write(&path, content)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    prune_logs(dir);
+    Ok(path)
+}
+
+/// Deletes the oldest logs beyond [`MAX_LOG_FILES`] (names sort by time).
+fn prune_logs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut logs: Vec<(String, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("log"))
+        .filter_map(|p| {
+            let name = p.file_name()?.to_str()?.to_string();
+            // Order by the trailing `<ts>-<pid>-<seq>` segments, whatever
+            // the prefix (`bash`, `edit`, `mcp-<server>-<tool>`).
+            let mut parts = name.rsplitn(4, '-');
+            let (seq, pid, ts) = (parts.next()?, parts.next()?, parts.next()?);
+            Some((format!("{ts}-{pid}-{seq}"), p))
+        })
+        .collect();
+    if logs.len() <= MAX_LOG_FILES {
+        return;
+    }
+    logs.sort();
+    let excess = logs.len() - MAX_LOG_FILES;
+    for (_, path) in logs.into_iter().take(excess) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Keeps the first lines of `text` that fit the budget; the full text goes to
+/// a log file. Returns the body and, when clipped, the log path.
+fn clip_to_log(
+    ctx: &ToolContext<'_>,
+    kind: &str,
+    text: &str,
     max_lines: usize,
     max_chars: usize,
-) -> Result<String, String> {
-    let lines: Vec<&str> = output.lines().collect();
-    let total_lines = lines.len();
-    let total_chars = output.chars().count();
-
-    if total_lines <= max_lines && total_chars <= max_chars {
-        return Ok(output.to_string());
+) -> (String, Option<String>) {
+    if text.lines().count() <= max_lines && text.chars().count() <= max_chars {
+        return (text.to_string(), None);
     }
-
-    let temp_path = offload_to_temp_file(output)?;
-
-    if total_lines <= HEAD_PREVIEW_LINES + TAIL_PREVIEW_LINES {
-        let preview = lines
-            .iter()
-            .map(|l| clip_line(l, MAX_PREVIEW_LINE_CHARS))
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Ok(format!(
-            "[output clipped: {total_lines} lines, {total_chars} chars exceeded budget; full output saved to {}]\n{preview}",
-            temp_path.display()
-        ));
+    let mut kept = String::new();
+    let mut shown = 0usize;
+    for line in text.lines() {
+        let line = clip_line(line, MAX_PREVIEW_LINE_CHARS);
+        if shown >= max_lines || kept.chars().count() + line.chars().count() > max_chars {
+            break;
+        }
+        kept.push_str(&line);
+        kept.push('\n');
+        shown += 1;
     }
-
-    let head = lines[..HEAD_PREVIEW_LINES]
-        .iter()
-        .map(|l| clip_line(l, MAX_PREVIEW_LINE_CHARS))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let tail = lines[total_lines - TAIL_PREVIEW_LINES..]
-        .iter()
-        .map(|l| clip_line(l, MAX_PREVIEW_LINE_CHARS))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let omitted = total_lines - HEAD_PREVIEW_LINES - TAIL_PREVIEW_LINES;
-
-    Ok(format!(
-        "[output clipped: {total_lines} lines, {total_chars} chars; full output saved to {}]\n\
-         --- first {HEAD_PREVIEW_LINES} lines ---\n\
-         {head}\n\
-         --- {omitted} lines omitted (inspect full output at {}) ---\n\
-         --- last {TAIL_PREVIEW_LINES} lines ---\n\
-         {tail}",
-        temp_path.display(),
-        temp_path.display()
-    ))
+    let total = text.lines().count();
+    kept.push_str(&format!("  ... {} more lines clipped ...", total - shown));
+    match save_log(ctx, kind, text) {
+        Ok(log) => (kept, Some(log)),
+        Err(err) => (
+            format!("{kept}\n(full text could not be saved: {err})"),
+            None,
+        ),
+    }
 }
 
 fn offload_to_temp_file(content: &str) -> Result<std::path::PathBuf, String> {
@@ -1030,55 +1260,87 @@ fn resolve_new_in_workspace(ctx: &ToolContext<'_>, raw: &str) -> Result<PathBuf,
     Ok(target)
 }
 
-async fn run_read_file(args: ReadFileArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
+async fn run_read_file(args: ReadFileArgs, ctx: &ToolContext<'_>) -> Result<Envelope, Envelope> {
+    let path_label = args.path.trim().to_string();
     let resolved = match resolve_existing_in_workspace(ctx, &args.path) {
         Ok(path) => path,
         Err(err) => {
-            // Clipped tool output lives in the temp dir; reading it back is
-            // part of the offload contract and exposes nothing new.
+            // Clipped tool output may live in the temp dir (when the
+            // workspace is not writable); reading it back is part of the
+            // offload contract and exposes nothing new.
             let candidate = std::fs::canonicalize(resolve_path(ctx.cwd, args.path.trim()))
                 .ok()
                 .filter(|p| is_offloaded_output_file(p));
-            candidate.ok_or(err)?
+            candidate.ok_or_else(|| Envelope::from(err).field("path", &path_label))?
         }
     };
     let content = tokio::fs::read_to_string(&resolved)
         .await
         .map_err(|e| format!("failed to read `{}`: {e}", args.path))?;
+    if let Some(tracker) = ctx.file_tracker {
+        tracker.record(&resolved);
+    }
 
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
     if total == 0 {
-        return Ok(format!("{} (empty file)", args.path));
+        return Ok(Envelope::ok(format!("{path_label} (empty file)"))
+            .field("path", &path_label)
+            .field("lines", "0/0"));
     }
 
     let start = args.start_line.unwrap_or(1).max(1);
     let end = args.end_line.unwrap_or(total).min(total);
     if start > total || start > end {
-        return Err(format!(
-            "invalid line range {start}..={end} for `{}` ({total} lines)",
-            args.path
-        ));
+        return Err(Envelope::error(
+            "invalid_range",
+            format!("invalid line range {start}..={end} for `{path_label}` ({total} lines)"),
+        )
+        .field("path", &path_label)
+        .with_next(format!(
+            "call read_file path={path_label} start_line=1 end_line={}",
+            total.min(200)
+        )));
     }
 
-    let numbered = lines[start - 1..end]
-        .iter()
-        .enumerate()
-        .map(|(idx, line)| format!("{}: {line}", start + idx))
-        .collect::<Vec<_>>()
-        .join("\n");
-
+    // Large ranges are cut to a window; the file itself is the full copy,
+    // so nothing is offloaded and the hint names the next window.
     let line_budget = ctx.max_output_lines.saturating_mul(5).max(120);
     let char_budget = ctx.max_output_chars.saturating_mul(3).max(12_000);
-    if numbered.lines().count() > line_budget || numbered.chars().count() > char_budget {
-        clip_or_offload_output(&numbered, line_budget, char_budget)
-    } else {
-        Ok(numbered)
+    let mut body = String::new();
+    let mut shown_end = start - 1;
+    for (idx, line) in lines[start - 1..end].iter().enumerate() {
+        let numbered = format!("{}: {line}", start + idx);
+        let over_lines = idx >= line_budget;
+        let over_chars = body.chars().count() + numbered.chars().count() > char_budget;
+        if idx > 0 && (over_lines || over_chars) {
+            break;
+        }
+        if idx > 0 {
+            body.push('\n');
+        }
+        body.push_str(&numbered);
+        shown_end = start + idx;
     }
+
+    let mut envelope = Envelope::ok(body)
+        .field("path", &path_label)
+        .field("lines", format!("{start}-{shown_end}/{total}"));
+    if shown_end < end {
+        let window = shown_end - start + 1;
+        envelope = envelope.field("clipped", true).with_next(format!(
+            "call read_file path={path_label} start_line={} end_line={}",
+            shown_end + 1,
+            (shown_end + window).min(end)
+        ));
+    }
+    Ok(envelope)
 }
 
-async fn run_write_file(args: WriteFileArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
-    let path = resolve_new_in_workspace(ctx, &args.path)?;
+async fn run_write_file(args: WriteFileArgs, ctx: &ToolContext<'_>) -> Result<Envelope, Envelope> {
+    let path_label = args.path.trim().to_string();
+    let path = resolve_new_in_workspace(ctx, &args.path)
+        .map_err(|e| Envelope::from(e).field("path", &path_label))?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent).await.map_err(|e| {
@@ -1090,13 +1352,18 @@ async fn run_write_file(args: WriteFileArgs, ctx: &ToolContext<'_>) -> Result<St
     tokio::fs::write(&path, &args.content)
         .await
         .map_err(|e| format!("failed to write `{}`: {e}", args.path))?;
+    if let Some(tracker) = ctx.file_tracker {
+        tracker.record(&path);
+    }
 
     let bytes = args.content.len();
     let lines = args.content.lines().count();
-    Ok(format!(
-        "Wrote {bytes} bytes ({lines} lines) to `{}`.",
-        args.path
+    Ok(Envelope::ok(format!(
+        "Wrote {bytes} bytes ({lines} lines) to `{path_label}`."
     ))
+    .field("path", &path_label)
+    .field("bytes", bytes)
+    .field("lines", lines))
 }
 
 /// Runs an in-process `delegate` sub-agent.
@@ -1140,12 +1407,13 @@ async fn run_delegate(args: DelegateArgs, ctx: &mut ToolContext<'_>) -> Result<S
         user_input: &delegate::build_delegate_task_message(&req),
         max_iterations: req.max_turns as usize,
         session_id: Some(&delegate_session_id),
+        gauge: None,
     };
 
     // The sub-agent never sees the parent's context. It gets its own copy of
     // the cwd (so it cannot move the parent, e.g. into a worktree), no
-    // delegate backend or schema (so it cannot spawn a sub-agent), and an
-    // allow-list the dispatcher enforces on every call.
+    // delegate backend or schema (so it cannot spawn a sub-agent), no MCP
+    // servers, and an allow-list the dispatcher enforces on every call.
     let mut child_cwd = ctx.cwd.clone();
     let mut child_ctx = ToolContext {
         memory: ctx.memory,
@@ -1161,6 +1429,8 @@ async fn run_delegate(args: DelegateArgs, ctx: &mut ToolContext<'_>) -> Result<S
         delegate_usage: None,
         allowed_tools: Some(allowed),
         depth: ctx.depth.saturating_add(1),
+        file_tracker: ctx.file_tracker,
+        mcp: None,
     };
 
     let result = crate::run_turn_core(
@@ -1182,6 +1452,8 @@ async fn run_delegate(args: DelegateArgs, ctx: &mut ToolContext<'_>) -> Result<S
     sink.cached_tokens = turn.telemetry.cached_tokens;
     sink.completion_tokens = turn.telemetry.completion_tokens;
     sink.turns = turn.telemetry.llm_turns;
+    sink.reported_cost_usd = turn.telemetry.reported_cost_usd;
+    sink.reported_cost_calls = turn.telemetry.reported_cost_calls;
 
     if let Some(target) = ctx.delegate_usage.as_deref_mut() {
         target.merge(&sink);
@@ -1290,15 +1562,33 @@ fn line_number_at(content: &str, offset: usize) -> usize {
     bytes[..end].iter().filter(|&&b| b == b'\n').count() + 1
 }
 
-async fn run_edit_file(args: EditFileArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
+async fn run_edit_file(args: EditFileArgs, ctx: &ToolContext<'_>) -> Result<Envelope, Envelope> {
+    let path_label = args.path.trim().to_string();
     if args.old_text.is_empty() {
-        return Err("`old_text` must not be empty".to_string());
+        return Err(Envelope::from("`old_text` must not be empty".to_string()));
     }
     if args.old_text == args.new_text {
-        return Err("`old_text` and `new_text` are identical; nothing to change".to_string());
+        return Err(Envelope::from(
+            "`old_text` and `new_text` are identical; nothing to change".to_string(),
+        ));
     }
 
-    let path = resolve_edit_target(ctx, &args.path)?;
+    let path = resolve_edit_target(ctx, &args.path)
+        .map_err(|e| Envelope::from(e).field("path", &path_label))?;
+
+    // Self-healing guard: if the file changed on disk since the agent last
+    // read or wrote it, `old_text` may come from stale content.
+    if ctx.file_tracker.is_some_and(|t| t.is_stale(&path)) {
+        return Err(Envelope::error(
+            "stale_file",
+            format!(
+                "`{path_label}` changed on disk since it was last read; the edit was not applied"
+            ),
+        )
+        .field("path", &path_label)
+        .with_next(format!("call read_file path={path_label}")));
+    }
+
     let content = tokio::fs::read_to_string(&path)
         .await
         .map_err(|e| format!("failed to read `{}` as UTF-8 text: {e}", args.path))?;
@@ -1309,18 +1599,27 @@ async fn run_edit_file(args: EditFileArgs, ctx: &ToolContext<'_>) -> Result<Stri
         .collect();
 
     if matches.is_empty() {
-        return Err(format!(
-            "`old_text` was not found in `{}`; the file was left unchanged",
-            args.path
-        ));
+        return Err(Envelope::error(
+            "no_match",
+            format!("`old_text` was not found in `{path_label}`; the file was left unchanged"),
+        )
+        .field("path", &path_label)
+        .with_next(format!(
+            "call read_file path={path_label} and copy `old_text` exactly"
+        )));
     }
 
     if !args.replace_all && matches.len() > 1 {
-        return Err(format!(
-            "`old_text` matched {} times in `{}`; include more surrounding context to target a single occurrence, or set `replace_all` to true. The file was left unchanged.",
-            matches.len(),
-            args.path
-        ));
+        return Err(Envelope::error(
+            "ambiguous_match",
+            format!(
+                "`old_text` matched {} times in `{path_label}`; include more surrounding context to target a single occurrence, or set `replace_all` to true. The file was left unchanged.",
+                matches.len()
+            ),
+        )
+        .field("path", &path_label)
+        .field("count", matches.len())
+        .with_next("add surrounding context to `old_text` or set `replace_all` to true"));
     }
 
     let mut updated = String::with_capacity(content.len() + args.new_text.len());
@@ -1333,6 +1632,9 @@ async fn run_edit_file(args: EditFileArgs, ctx: &ToolContext<'_>) -> Result<Stri
     updated.push_str(&content[cursor..]);
 
     atomic_write(&path, &updated).await?;
+    if let Some(tracker) = ctx.file_tracker {
+        tracker.record(&path);
+    }
 
     let first_start = matches[0].0;
     let last_end = matches.last().expect("at least one match").1;
@@ -1353,50 +1655,117 @@ async fn run_edit_file(args: EditFileArgs, ctx: &ToolContext<'_>) -> Result<Stri
         args.path
     );
 
-    clip_or_offload_output(&rendered, ctx.max_output_lines, ctx.max_output_chars)
+    let (body, log) = clip_to_log(
+        ctx,
+        "edit",
+        &rendered,
+        ctx.max_output_lines,
+        ctx.max_output_chars,
+    );
+    let mut envelope = Envelope::ok(body)
+        .field("path", &path_label)
+        .field("lines", format!("{start_line}-{end_line}"))
+        .field("replaced", matches.len());
+    if let Some(log) = log {
+        envelope = envelope
+            .field("clipped", true)
+            .with_next(format!("read_file path={log} to see the full diff"));
+    }
+    Ok(envelope)
 }
 
-fn run_recall(args: RecallArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
-    let limit = args.limit.unwrap_or(5);
-    let hits = ctx.memory.recall(&args.query, limit)?;
+fn run_recall(args: RecallArgs, ctx: &ToolContext<'_>) -> Result<Envelope, Envelope> {
+    let limit = args.limit.unwrap_or(5).clamp(1, 20);
+    let (hits, total) = ctx.memory.recall_with_total(&args.query, limit)?;
     if hits.is_empty() {
-        return Ok(format!("No memories matched `{}`.", args.query));
+        return Ok(
+            Envelope::ok(format!("No memories matched `{}`.", args.query)).field("count", "0/0"),
+        );
     }
 
-    let formatted = hits
+    let shown = hits.len();
+    let rows: Vec<Vec<String>> = hits
         .into_iter()
-        .map(|m| format!("[{} | {}] {}", m.created_at, m.topic, m.fact))
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok(formatted)
+        .map(|m| vec![m.created_at, m.topic, m.fact])
+        .collect();
+    let mut envelope = Envelope::ok(axi::toon_table(
+        "memories",
+        &["created_at", "topic", "fact"],
+        &rows,
+    ))
+    .field("count", format!("{shown}/{total}"));
+    if shown < total {
+        envelope = envelope.with_next(format!(
+            "narrow the query or raise `limit` (max 20) to see the other {} match(es)",
+            total - shown
+        ));
+    }
+    Ok(envelope)
 }
 
-fn run_read_skill(args: ReadSkillArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
-    let content = skills::read_skill(ctx.skills_dir, &args.name)?;
+fn run_read_skill(args: ReadSkillArgs, ctx: &ToolContext<'_>) -> Result<Envelope, Envelope> {
+    let content = match skills::read_skill(ctx.skills_dir, &args.name) {
+        Ok(content) => content,
+        Err(err) if err.contains("not found") => {
+            let rows: Vec<Vec<String>> = skills::list_skills(ctx.skills_dir)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| vec![s.name, s.description])
+                .collect();
+            let mut envelope = Envelope::error("not_found", err);
+            envelope.body.push('\n');
+            envelope
+                .body
+                .push_str(&axi::toon_table("skills", &["name", "description"], &rows));
+            return Err(envelope
+                .field("count", rows.len())
+                .with_next("call read_skill with one of the names listed above"));
+        }
+        Err(err) => return Err(Envelope::from(err)),
+    };
     let canonical = skills::sanitize_skill_name(&args.name)?;
     ctx.memory.record_skill_usage(&canonical)?;
-    Ok(content)
+    Ok(Envelope::ok(content).field("skill", canonical))
 }
 
 /// Loads the full body of a `SKILL.md` playbook (project-local first, then user-global).
-fn run_load_skill(args: LoadSkillArgs, ctx: &ToolContext<'_>) -> Result<String, String> {
-    let playbook = playbooks::find_playbook(ctx.workspace_root, ctx.home_dir, &args.name)?
-        .ok_or_else(|| {
+fn run_load_skill(args: LoadSkillArgs, ctx: &ToolContext<'_>) -> Result<Envelope, Envelope> {
+    let Some(playbook) = playbooks::find_playbook(ctx.workspace_root, ctx.home_dir, &args.name)?
+    else {
+        let rows: Vec<Vec<String>> =
+            playbooks::discover_playbooks(ctx.workspace_root, ctx.home_dir)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| vec![p.name, p.scope.label().to_string(), p.description])
+                .collect();
+        let mut envelope = Envelope::error(
+            "not_found",
             format!(
                 "playbook `{}` not found in {} or {}",
                 args.name.trim(),
                 playbooks::PROJECT_PLAYBOOK_DIR,
                 playbooks::USER_PLAYBOOK_DIR
-            )
-        })?;
+            ),
+        );
+        envelope.body.push('\n');
+        envelope.body.push_str(&axi::toon_table(
+            "playbooks",
+            &["name", "scope", "description"],
+            &rows,
+        ));
+        return Err(envelope
+            .field("count", rows.len())
+            .with_next("call load_skill with one of the names listed above"));
+    };
 
     let body = playbooks::load_playbook_body(&playbook.path)?;
-    Ok(format!(
+    Ok(Envelope::ok(format!(
         "# Playbook: {} ({})\n# Source: {}\n\n{body}",
         playbook.name,
         playbook.scope.label(),
         playbook.path.display()
     ))
+    .field("playbook", playbook.name))
 }
 
 async fn run_checkpoint_start(
@@ -1573,6 +1942,280 @@ async fn run_checkpoint_update(
     Ok(response)
 }
 
+#[cfg(feature = "mcp")]
+#[derive(Debug, Deserialize)]
+struct McpListArgs {
+    #[serde(default)]
+    server: Option<String>,
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Debug, Deserialize)]
+struct McpInspectArgs {
+    server: String,
+    tool: String,
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Debug, Deserialize)]
+struct McpCallArgs {
+    server: String,
+    tool: String,
+    #[serde(default)]
+    arguments: Option<Value>,
+}
+
+/// Description characters kept per row of the `mcp_list` table.
+#[cfg(feature = "mcp")]
+const MCP_LIST_DESCRIPTION_CHARS: usize = 80;
+/// Description characters kept by `mcp_inspect`.
+#[cfg(feature = "mcp")]
+const MCP_INSPECT_DESCRIPTION_CHARS: usize = 1000;
+
+#[cfg(feature = "mcp")]
+fn mcp_manager<'a>(ctx: &ToolContext<'a>) -> Result<&'a crate::mcp::McpManager, Envelope> {
+    ctx.mcp.ok_or_else(|| {
+        Envelope::error(
+            "not_permitted",
+            "MCP servers are not available in this context",
+        )
+    })
+}
+
+/// The AXI envelope of a failed MCP request, with a hint that fits the cause.
+#[cfg(feature = "mcp")]
+fn mcp_error_envelope(err: &crate::mcp::McpError, server: &str, tool: Option<&str>) -> Envelope {
+    use crate::mcp::McpError;
+    let mut envelope = Envelope::error(err.code(), err.to_string()).field("server", server);
+    if let Some(tool) = tool {
+        envelope = envelope.field("tool", tool);
+    }
+    let hint = match err {
+        McpError::UnknownServer { known, .. } if known.is_empty() => {
+            "no MCP server is configured".to_string()
+        }
+        McpError::UnknownServer { known, .. } => {
+            format!("use one of the configured servers: {}", known.join(", "))
+        }
+        McpError::UnknownTool { server, .. } => format!("call mcp_list server={server}"),
+        McpError::Timeout { .. } => format!(
+            "the server restarts on the next call; raise timeout_secs in [mcp.servers.{server}] if the tool is slow"
+        ),
+        McpError::ProcessExited(_) => {
+            "the server restarts on the next call; if it keeps exiting, check its command and args".to_string()
+        }
+        McpError::RestartLimit(_) => format!(
+            "fix [mcp.servers.{server}] in mergen.toml, then /reset to try again"
+        ),
+        McpError::Spawn(_) => format!("check command and args in [mcp.servers.{server}]"),
+        McpError::Rpc { .. } => match tool {
+            Some(tool) => format!("check the arguments with mcp_inspect server={server} tool={tool}"),
+            None => "the server rejected the request; do not repeat it unchanged".to_string(),
+        },
+        McpError::Protocol(_) => "the server sent an invalid reply; do not repeat the call unchanged".to_string(),
+    };
+    envelope.with_next(hint)
+}
+
+/// Log name prefix of an MCP call: `mcp-<server>-<tool>`.
+#[cfg(feature = "mcp")]
+fn mcp_log_kind(server: &str, tool: &str) -> String {
+    let clean = |raw: &str| -> String {
+        raw.chars()
+            .take(40)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    format!("mcp-{}-{}", clean(server), clean(tool))
+}
+
+/// `mcp_list`: the tools of one or all servers as a TOON table.
+#[cfg(feature = "mcp")]
+async fn run_mcp_list(args: McpListArgs, ctx: &ToolContext<'_>) -> Result<Envelope, Envelope> {
+    let mcp = mcp_manager(ctx)?;
+    let requested = args
+        .server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let targets: Vec<String> = match requested {
+        Some(server) => vec![server.to_string()],
+        None => mcp.server_names(),
+    };
+
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut failures: Vec<(String, crate::mcp::McpError)> = Vec::new();
+    for server in &targets {
+        match mcp.list_tools(server).await {
+            Ok(tools) => rows.extend(tools.into_iter().map(|tool| {
+                vec![
+                    server.clone(),
+                    tool.name,
+                    crate::mcp::short_description(&tool.description, MCP_LIST_DESCRIPTION_CHARS),
+                ]
+            })),
+            Err(err) if requested.is_some() => return Err(mcp_error_envelope(&err, server, None)),
+            Err(err) => failures.push((server.clone(), err)),
+        }
+    }
+
+    let answered = targets.len() - failures.len();
+    let mut body = axi::toon_table("tools", &["server", "name", "description"], &rows);
+    if !failures.is_empty() {
+        let failed: Vec<Vec<String>> = failures
+            .iter()
+            .map(|(server, err)| vec![server.clone(), err.code().to_string(), err.to_string()])
+            .collect();
+        body.push('\n');
+        body.push_str(&axi::toon_table(
+            "errors",
+            &["server", "err", "message"],
+            &failed,
+        ));
+    }
+
+    if answered == 0 && !failures.is_empty() {
+        let code = failures[0].1.code();
+        let mut envelope = Envelope::error(code, body)
+            .field("servers", 0)
+            .field("failed", failures.len());
+        envelope =
+            envelope.with_next("fix the servers listed above; they restart on the next call");
+        return Err(envelope);
+    }
+
+    let mut envelope = Envelope::ok(body)
+        .field("servers", answered)
+        .field("tools", rows.len());
+    if !failures.is_empty() {
+        envelope = envelope.field("failed", failures.len());
+    }
+    if !rows.is_empty() {
+        envelope =
+            envelope.with_next("call mcp_inspect server=<server> tool=<name> before mcp_call");
+    }
+    Ok(envelope)
+}
+
+/// `mcp_inspect`: the input schema of exactly one tool.
+#[cfg(feature = "mcp")]
+async fn run_mcp_inspect(
+    args: McpInspectArgs,
+    ctx: &ToolContext<'_>,
+) -> Result<Envelope, Envelope> {
+    let mcp = mcp_manager(ctx)?;
+    let tool = mcp
+        .tool(&args.server, &args.tool)
+        .await
+        .map_err(|err| mcp_error_envelope(&err, &args.server, Some(&args.tool)))?;
+
+    let schema = serde_json::to_string(&tool.input_schema).unwrap_or_else(|_| "{}".to_string());
+    let description = crate::mcp::short_description(
+        &tool
+            .description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        MCP_INSPECT_DESCRIPTION_CHARS,
+    );
+    let mut envelope = Envelope::ok("")
+        .field("server", &args.server)
+        .field("tool", &tool.name);
+
+    let limit = ctx.max_output_chars.max(2000);
+    let shown = if schema.chars().count() > limit {
+        let pretty = serde_json::to_string_pretty(&tool.input_schema).unwrap_or_default();
+        let kind = format!("{}-schema", mcp_log_kind(&args.server, &tool.name));
+        envelope = envelope.field("clipped", true);
+        match save_log(ctx, &kind, &pretty) {
+            Ok(log) => {
+                envelope = envelope
+                    .field("log", &log)
+                    .with_next(format!("read_file path={log} for the full schema"));
+            }
+            Err(err) => {
+                envelope = envelope.with_next(format!("the full schema could not be saved: {err}"))
+            }
+        }
+        let mut clipped: String = schema.chars().take(limit).collect();
+        clipped.push_str(" …");
+        clipped
+    } else {
+        schema
+    };
+    envelope.body = format!("description: {description}\ninput_schema: {shown}");
+    Ok(envelope)
+}
+
+/// `mcp_call`: runs one tool; long output is digested like `bash_exec`.
+#[cfg(feature = "mcp")]
+async fn run_mcp_call(args: McpCallArgs, ctx: &ToolContext<'_>) -> Result<Envelope, Envelope> {
+    let mcp = mcp_manager(ctx)?;
+    let arguments = match args.arguments {
+        None | Some(Value::Null) => json!({}),
+        Some(value @ Value::Object(_)) => value,
+        Some(_) => {
+            return Err(
+                Envelope::error("invalid_args", "`arguments` must be a JSON object")
+                    .field("server", &args.server)
+                    .field("tool", &args.tool)
+                    .with_next(format!(
+                        "call mcp_inspect server={} tool={} for the expected arguments",
+                        args.server, args.tool
+                    )),
+            )
+        }
+    };
+
+    let started = Instant::now();
+    let result = mcp
+        .call_tool(&args.server, &args.tool, arguments)
+        .await
+        .map_err(|err| mcp_error_envelope(&err, &args.server, Some(&args.tool)))?;
+    let output = crate::mcp::render_call_result(&result);
+    let lines = output.text.lines().count();
+
+    let mut envelope = Envelope::ok("")
+        .field("server", &args.server)
+        .field("tool", &args.tool)
+        .field("blocks", output.blocks)
+        .field("dur", format_duration(started.elapsed()))
+        .field("lines", lines);
+    if output.text.trim().is_empty() {
+        envelope.body = "(no content)".to_string();
+    } else if lines <= ctx.max_output_lines && output.text.chars().count() <= ctx.max_output_chars {
+        envelope.body = output.text;
+    } else {
+        envelope = attach_digest(
+            envelope,
+            ctx,
+            &mcp_log_kind(&args.server, &args.tool),
+            &output.text,
+        );
+    }
+
+    if output.is_error {
+        envelope.ok = false;
+        envelope
+            .fields
+            .insert(0, ("err".to_string(), "mcp_tool_error".to_string()));
+        if envelope.next.is_none() {
+            envelope = envelope.with_next(format!(
+                "check the arguments with mcp_inspect server={} tool={}",
+                args.server, args.tool
+            ));
+        }
+        return Err(envelope);
+    }
+    Ok(envelope)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1725,6 +2368,8 @@ mod tests {
             delegate_usage: None,
             allowed_tools: None,
             depth: 0,
+            file_tracker: None,
+            mcp: None,
         }
     }
 
@@ -2028,30 +2673,140 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn bash_exec_digests_long_failing_output_and_saves_the_full_log() {
+        let root = unique_test_root("bash_digest");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+
+        // A cargo-test-like run: lots of noise, one compiler error block, a
+        // failing summary, exit code 101.
+        let script = r#"for i in $(seq 1 300); do echo "   Compiling noise$i v0.1.0"; done
+echo "error[E0599]: no method named \`frobnicate\` found"
+echo "  --> src/lib.rs:7:9"
+echo ""
+for i in $(seq 1 200); do echo "test t$i ... ok"; done
+echo "test result: FAILED. 200 passed; 1 failed"
+exit 101"#;
+        let res = execute_tool(
+            "bash_exec",
+            &json_args(json!({ "command": script })),
+            &mut ctx,
+        )
+        .await;
+        assert!(res.is_error, "exit 101 is a failure");
+
+        let status = res.output.lines().next().unwrap();
+        assert!(status.starts_with("ok=false exit=101 dur="), "{status}");
+        assert!(status.contains(" lines=504"), "{status}");
+        assert!(status.contains(" clipped=true"), "{status}");
+        assert!(status.contains(" log=.mergen/logs/bash-"), "{status}");
+
+        // The body keeps the error block and the summary, not the noise.
+        assert!(res.output.contains("301: error[E0599]"), "{}", res.output);
+        assert!(res.output.contains("302:   --> src/lib.rs:7:9"));
+        assert!(res
+            .output
+            .contains("test result: FAILED. 200 passed; 1 failed"));
+        assert!(!res.output.contains("Compiling noise150"));
+        assert!(!res.output.contains("test t100 ... ok"));
+        assert!(res.output.lines().count() <= 50, "{}", res.output);
+
+        // One `next:` line pointing at the saved log.
+        let next: Vec<&str> = res
+            .output
+            .lines()
+            .filter(|l| l.starts_with("next: "))
+            .collect();
+        assert_eq!(next.len(), 1, "{}", res.output);
+        assert!(
+            next[0].contains("read_file path=.mergen/logs/bash-"),
+            "{}",
+            next[0]
+        );
+        assert!(next[0].contains("start_line=300"), "{}", next[0]);
+
+        // The full log is on disk, git-ignored, and readable through read_file.
+        let log_rel = status
+            .split(' ')
+            .find_map(|f| f.strip_prefix("log="))
+            .unwrap()
+            .to_string();
+        let full = std::fs::read_to_string(root.join(&log_rel)).unwrap();
+        assert_eq!(full.lines().count(), 504);
+        assert!(full.contains("Compiling noise150"));
+        assert_eq!(
+            std::fs::read_to_string(root.join(".mergen/.gitignore")).unwrap(),
+            "*\n"
+        );
+        let res = execute_tool(
+            "read_file",
+            &json_args(json!({ "path": log_rel, "start_line": 300, "end_line": 302 })),
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        assert!(
+            res.output.starts_with("ok=true path=.mergen/logs/"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.contains("lines=300-302/504"), "{}", res.output);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn short_bash_output_is_returned_verbatim_with_a_status_line() {
+        let root = unique_test_root("bash_short");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+
+        let res = execute_tool("bash_exec", r#"{"command":"echo one; echo two"}"#, &mut ctx).await;
+        assert!(!res.is_error);
+        let mut lines = res.output.lines();
+        let status = lines.next().unwrap();
+        assert!(status.starts_with("ok=true exit=0 dur="), "{status}");
+        assert!(status.ends_with(" lines=2"), "{status}");
+        assert_eq!(lines.collect::<Vec<_>>(), vec!["one", "two"]);
+        assert!(
+            !res.output.contains("next:"),
+            "no hint without clipping or error"
+        );
+        assert!(!root.join(".mergen").exists(), "no log for short output");
+
+        let res = execute_tool("bash_exec", r#"{"command":"exit 3"}"#, &mut ctx).await;
+        assert!(res.is_error);
+        assert!(res.output.starts_with("ok=false exit=3 "), "{}", res.output);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
-    fn output_clipping_and_offloading_works() {
-        let short = "line 1\nline 2\nline 3";
-        assert_eq!(clip_or_offload_output(short, 40, 4000).unwrap(), short);
-
-        let long = (1..=100)
-            .map(|i| format!("output line {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let clipped = clip_or_offload_output(&long, 40, 4000).unwrap();
-        assert!(clipped.contains("output line 1"));
-        assert!(clipped.contains("output line 15"));
-        assert!(!clipped.contains("output line 50"));
-        assert!(clipped.contains("output line 86"));
-        assert!(clipped.contains("output line 100"));
-        assert!(clipped.contains("full output saved to "));
-
-        let marker = "full output saved to ";
-        let start = clipped.find(marker).unwrap() + marker.len();
-        let end = clipped[start..].find(']').unwrap() + start;
-        let saved_path = &clipped[start..end];
-        let full = std::fs::read_to_string(saved_path).expect("temp file readable");
-        assert_eq!(full, long);
-        let _ = std::fs::remove_file(saved_path);
+    fn logs_are_pruned_to_the_newest_files() {
+        let root = unique_test_root("log_prune");
+        let dir = root.join(LOG_DIR);
+        for _ in 0..(MAX_LOG_FILES + 5) {
+            write_log_file(&dir, "bash", "x").unwrap();
+        }
+        let count = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .map(|e| e.path().extension().is_some_and(|x| x == "log"))
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(count, MAX_LOG_FILES);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -2080,6 +2835,8 @@ mod tests {
             delegate_usage: None,
             allowed_tools: None,
             depth: 0,
+            file_tracker: None,
+            mcp: None,
         };
 
         let start_res = execute_tool(
@@ -2148,6 +2905,8 @@ mod tests {
             delegate_usage: None,
             allowed_tools: None,
             depth: 0,
+            file_tracker: None,
+            mcp: None,
         };
 
         skills::save_skill(&skills_dir, "check_disk", "Inspect disk space", "df -h")
@@ -2197,6 +2956,8 @@ mod tests {
             delegate_usage: None,
             allowed_tools: None,
             depth: 0,
+            file_tracker: None,
+            mcp: None,
         };
 
         let write_res = execute_tool(
@@ -2216,8 +2977,14 @@ mod tests {
         let bash_res = execute_tool("bash_exec", r#"{"command":"pwd"}"#, &mut ctx).await;
         assert!(!bash_res.is_error, "bash failed: {}", bash_res.output);
         let canonical_root = std::fs::canonicalize(&tmp_root).unwrap_or(tmp_root.clone());
-        let reported = std::fs::canonicalize(bash_res.output.trim())
-            .unwrap_or_else(|_| PathBuf::from(bash_res.output.trim()));
+        // Body = everything after the AXI status line.
+        let body = bash_res
+            .output
+            .split_once('\n')
+            .map(|(_, b)| b)
+            .unwrap_or("");
+        let reported =
+            std::fs::canonicalize(body.trim()).unwrap_or_else(|_| PathBuf::from(body.trim()));
         assert_eq!(reported, canonical_root);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
@@ -2284,6 +3051,8 @@ mod tests {
             delegate_usage: None,
             allowed_tools: None,
             depth: 0,
+            file_tracker: None,
+            mcp: None,
         };
 
         // 1. Start checkpoint with use_worktree = true
@@ -2412,6 +3181,8 @@ mod tests {
             delegate_usage: None,
             allowed_tools: None,
             depth: 0,
+            file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool(
@@ -2556,6 +3327,8 @@ mod tests {
             delegate_usage: Some(&mut usage),
             allowed_tools: None,
             depth: 0,
+            file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool(
@@ -2599,6 +3372,8 @@ mod tests {
             delegate_usage: None,
             allowed_tools: None,
             depth: 0,
+            file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool("delegate", r#"{"task":"   "}"#, &mut ctx).await;
@@ -2633,6 +3408,8 @@ mod tests {
             delegate_usage: None,
             allowed_tools: None,
             depth: 0,
+            file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool(
@@ -2681,6 +3458,8 @@ mod tests {
             delegate_usage: None,
             allowed_tools: None,
             depth: 0,
+            file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool(
@@ -2721,6 +3500,8 @@ mod tests {
             delegate_usage: None,
             allowed_tools: None,
             depth: 0,
+            file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool("delegate", r#"{"task":"anything"}"#, &mut ctx).await;
@@ -2806,6 +3587,8 @@ mod tests {
             delegate_usage: Some(&mut usage),
             allowed_tools: None,
             depth: 0,
+            file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool(
@@ -2904,6 +3687,8 @@ mod tests {
             delegate_usage: None,
             allowed_tools: None,
             depth: 0,
+            file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool(
@@ -3006,6 +3791,8 @@ mod tests {
             delegate_usage: None,
             allowed_tools: None,
             depth: 1,
+            file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool("delegate", r#"{"task":"nested"}"#, &mut ctx).await;
@@ -3326,6 +4113,692 @@ mod tests {
         std::env::remove_var("MERGEN_ZZ_PROBE_API_KEY");
         std::env::remove_var("MERGEN_ZZ_PROBE_CUSTOM");
         std::env::remove_var("MERGEN_ZZ_PROBE_PLAIN");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ------------------------------------------------------------------
+    // v0.8: AXI envelope, stale-file guard and TOON listings.
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn edit_file_refuses_a_file_that_changed_since_it_was_read() {
+        let root = unique_test_root("stale");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let tracker = FileTracker::default();
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+        ctx.file_tracker = Some(&tracker);
+
+        let res = execute_tool("read_file", r#"{"path":"app.rs"}"#, &mut ctx).await;
+        assert!(!res.is_error, "{}", res.output);
+
+        // Someone else (a formatter, the user) rewrites the file.
+        std::fs::write(&file, "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"app.rs","old_text":"fn main() {}","new_text":"fn main() { run() }"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(res.is_error);
+        let lines: Vec<&str> = res.output.lines().collect();
+        assert_eq!(
+            lines[0], "ok=false err=stale_file path=app.rs",
+            "{}",
+            res.output
+        );
+        assert_eq!(*lines.last().unwrap(), "next: call read_file path=app.rs");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn main() {\n    println!(\"hi\");\n}\n",
+            "a stale edit must not touch the file"
+        );
+
+        // Following the hint heals the situation.
+        let res = execute_tool("read_file", r#"{"path":"app.rs"}"#, &mut ctx).await;
+        assert!(!res.is_error);
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"app.rs","old_text":"println!(\"hi\");","new_text":"println!(\"hello\");"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        assert!(
+            res.output
+                .starts_with("ok=true path=app.rs lines=2-2 replaced=1"),
+            "{}",
+            res.output
+        );
+
+        // The agent's own edit refreshes the stamp: a second edit is fine.
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"app.rs","old_text":"hello","new_text":"merhaba"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn stale_detection_covers_mtime_only_changes_and_ignores_unread_files() {
+        let root = unique_test_root("stale_mtime");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("notes.txt");
+        std::fs::write(&file, "alpha\n").unwrap();
+        std::fs::write(root.join("never_read.txt"), "gamma\n").unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let tracker = FileTracker::default();
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+        ctx.file_tracker = Some(&tracker);
+
+        execute_tool("read_file", r#"{"path":"notes.txt"}"#, &mut ctx).await;
+        // Same size, new modification time.
+        let handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        handle
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        drop(handle);
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"notes.txt","old_text":"alpha","new_text":"beta"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(res.output.contains("err=stale_file"), "{}", res.output);
+
+        // A file the agent never read is edited without the check.
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"never_read.txt","old_text":"gamma","new_text":"delta"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+
+        // `/reset` forgets every stamp.
+        tracker.clear();
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"notes.txt","old_text":"alpha","new_text":"beta"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_file_errors_carry_codes_and_next_hints() {
+        let root = unique_test_root("edit_codes");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("dup.txt"), "x\nx\n").unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"dup.txt","old_text":"y","new_text":"z"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            res.output.starts_with("ok=false err=no_match path=dup.txt"),
+            "{}",
+            res.output
+        );
+        assert!(res
+            .output
+            .ends_with("next: call read_file path=dup.txt and copy `old_text` exactly"));
+
+        let res = execute_tool(
+            "edit_file",
+            r#"{"path":"dup.txt","old_text":"x","new_text":"z"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            res.output
+                .starts_with("ok=false err=ambiguous_match path=dup.txt count=2"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.contains("\nnext: "));
+
+        let res = execute_tool("edit_file", r#"{"path":"dup.txt"}"#, &mut ctx).await;
+        assert!(
+            res.output.starts_with("ok=false err=invalid_args"),
+            "{}",
+            res.output
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn read_file_windows_large_ranges_with_a_next_hint() {
+        let root = unique_test_root("read_window");
+        std::fs::create_dir_all(&root).unwrap();
+        let content: String = (1..=500).map(|i| format!("row {i}\n")).collect();
+        std::fs::write(root.join("big.txt"), content).unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+
+        // Budget: max(40 * 5, 120) = 200 lines.
+        let res = execute_tool("read_file", r#"{"path":"big.txt"}"#, &mut ctx).await;
+        assert!(!res.is_error);
+        assert!(
+            res.output
+                .starts_with("ok=true path=big.txt lines=1-200/500 clipped=true\n"),
+            "{}",
+            res.output.lines().next().unwrap()
+        );
+        assert!(res.output.contains("\n200: row 200\n"));
+        assert!(!res.output.contains("201: row 201"));
+        assert!(res
+            .output
+            .ends_with("next: call read_file path=big.txt start_line=201 end_line=400"));
+
+        let res = execute_tool(
+            "read_file",
+            r#"{"path":"big.txt","start_line":10,"end_line":12}"#,
+            &mut ctx,
+        )
+        .await;
+        assert_eq!(
+            res.output,
+            "ok=true path=big.txt lines=10-12/500\n10: row 10\n11: row 11\n12: row 12"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn recall_returns_a_toon_table_with_shown_and_total_counts() {
+        let root = unique_test_root("recall_toon");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        for i in 0..7 {
+            store
+                .remember("build", &format!("cargo build step {i}, then test"))
+                .unwrap();
+        }
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+
+        let res = execute_tool("recall", r#"{"query":"cargo build","limit":3}"#, &mut ctx).await;
+        assert!(!res.is_error, "{}", res.output);
+        let lines: Vec<&str> = res.output.lines().collect();
+        assert_eq!(lines[0], "ok=true count=3/7");
+        assert_eq!(lines[1], "memories[3]{created_at,topic,fact}:");
+        for row in &lines[2..5] {
+            assert!(row.starts_with("  \""), "timestamps are quoted: {row}");
+            assert!(row.contains(",build,\"cargo build step"), "{row}");
+        }
+        assert!(lines[5].starts_with("next: "), "{}", res.output);
+
+        let res = execute_tool("recall", r#"{"query":"nothingmatches"}"#, &mut ctx).await;
+        assert!(
+            res.output.starts_with("ok=true count=0/0\n"),
+            "{}",
+            res.output
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn unknown_skills_and_playbooks_list_alternatives_as_toon() {
+        let root = unique_test_root("skill_toon");
+        let skills_dir = root.join("skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::write(
+            skills_dir.join("deploy.sh"),
+            "# Deploy the app, safely\necho hi\n",
+        )
+        .unwrap();
+        let playbook_dir = root.join(playbooks::PROJECT_PLAYBOOK_DIR).join("review");
+        std::fs::create_dir_all(&playbook_dir).unwrap();
+        std::fs::write(
+            playbook_dir.join("SKILL.md"),
+            "---\nname: review\ndescription: Review Rust code\n---\nbody\n",
+        )
+        .unwrap();
+
+        let store = MemoryStore::open_in_memory().unwrap();
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+
+        let res = execute_tool("read_skill", r#"{"name":"deploi"}"#, &mut ctx).await;
+        assert!(res.is_error);
+        assert!(
+            res.output.starts_with("ok=false err=not_found count=1\n"),
+            "{}",
+            res.output
+        );
+        assert!(
+            res.output
+                .contains("skills[1]{name,description}:\n  deploy,\"Deploy the app, safely\""),
+            "{}",
+            res.output
+        );
+        assert!(res
+            .output
+            .ends_with("next: call read_skill with one of the names listed above"));
+
+        let res = execute_tool("load_skill", r#"{"name":"revue"}"#, &mut ctx).await;
+        assert!(res.is_error);
+        assert!(
+            res.output.contains(
+                "playbooks[1]{name,scope,description}:\n  review,project,Review Rust code"
+            ),
+            "{}",
+            res.output
+        );
+        assert!(res
+            .output
+            .ends_with("next: call load_skill with one of the names listed above"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ------------------------------------------------------------------
+    // v0.9: MCP meta-tools (`--features mcp`).
+    // ------------------------------------------------------------------
+
+    fn schema_tool_names(schema: &Value) -> Vec<String> {
+        schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn the_mcp_meta_tools_are_offered_only_when_a_server_is_configured() {
+        // No server: the schema is byte-for-byte the built-in one (zero tokens).
+        assert_eq!(session_tool_definitions(&[]), tool_definitions());
+        let with = schema_tool_names(&session_tool_definitions(&["fake".to_string()]));
+        let base = schema_tool_names(&tool_definitions());
+        assert_eq!(&with[..base.len()], &base[..]);
+        assert_eq!(&with[base.len()..], MCP_TOOL_NAMES);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn mcp_list_inspect_and_call_speak_axi_and_toon_end_to_end() {
+        let root = unique_test_root("mcp_e2e");
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = crate::mcp::test_support::fake_manager("normal", None, &root);
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+        ctx.mcp = Some(&manager);
+
+        // mcp_list: a TOON table of names and one-line descriptions only.
+        let res = execute_tool("mcp_list", "{}", &mut ctx).await;
+        assert!(!res.is_error, "{}", res.output);
+        let lines: Vec<&str> = res.output.lines().collect();
+        assert_eq!(lines[0], "ok=true servers=1 tools=6");
+        assert_eq!(lines[1], "tools[6]{server,name,description}:");
+        assert_eq!(lines[2], "  fake,echo,Echo the given text back.");
+        assert_eq!(lines[3], "  fake,long_output,Print a long build log");
+        assert_eq!(
+            lines.last().copied(),
+            Some("next: call mcp_inspect server=<server> tool=<name> before mcp_call")
+        );
+        assert!(!res.output.contains("second line"), "{}", res.output);
+        assert!(
+            !res.output.contains("properties"),
+            "no schema in the listing"
+        );
+
+        // mcp_inspect: exactly one schema.
+        let res = execute_tool(
+            "mcp_inspect",
+            r#"{"server":"fake","tool":"echo"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        assert!(
+            res.output.starts_with("ok=true server=fake tool=echo\n"),
+            "{}",
+            res.output
+        );
+        assert!(
+            res.output.contains(r#""required":["text"]"#),
+            "{}",
+            res.output
+        );
+        assert!(res
+            .output
+            .contains("This second line never reaches mcp_list."));
+        for other in ["long_output", "env_dump", "sleep", "crash"] {
+            assert!(!res.output.contains(other), "{other} leaked into inspect");
+        }
+
+        // mcp_call: short text comes back verbatim, with no `next:` hint.
+        let res = execute_tool(
+            "mcp_call",
+            r#"{"server":"fake","tool":"echo","arguments":{"text":"merhaba ğ 🚀"}}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        let (status, body) = res.output.split_once('\n').unwrap();
+        assert!(
+            status.starts_with("ok=true server=fake tool=echo blocks=1 dur="),
+            "{status}"
+        );
+        assert!(status.ends_with(" lines=1"), "{status}");
+        assert_eq!(body, "echo: merhaba ğ 🚀 (ping answered: true)");
+
+        // Long output: digested like bash_exec, full log under .mergen/logs/.
+        let res = execute_tool(
+            "mcp_call",
+            r#"{"server":"fake","tool":"long_output"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        let status = res.output.lines().next().unwrap();
+        assert!(
+            status.contains(" lines=300 clipped=true log=.mergen/logs/mcp-fake-long_output-"),
+            "{status}"
+        );
+        assert!(
+            res.output.contains("error[E0308]: mismatched types"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.lines().count() < 60, "digested: {}", res.output);
+        let log = status.split("log=").nth(1).unwrap();
+        let saved = std::fs::read_to_string(root.join(log)).unwrap();
+        assert_eq!(saved.lines().count(), 300, "the full text is kept");
+        let next = res.output.lines().last().unwrap();
+        assert!(
+            next.starts_with(&format!("next: read_file path={log} start_line=")),
+            "{next}"
+        );
+
+        // A tool-level error is an AXI error with a hint.
+        let res = execute_tool("mcp_call", r#"{"server":"fake","tool":"fail"}"#, &mut ctx).await;
+        assert!(res.is_error);
+        assert!(
+            res.output
+                .starts_with("ok=false err=mcp_tool_error server=fake tool=fail"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.contains("path must be absolute"));
+        assert!(res
+            .output
+            .ends_with("next: check the arguments with mcp_inspect server=fake tool=fail"));
+
+        // Bad arguments and unknown names never reach the server.
+        let res = execute_tool(
+            "mcp_call",
+            r#"{"server":"fake","tool":"echo","arguments":"hi"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            res.output.starts_with("ok=false err=invalid_args"),
+            "{}",
+            res.output
+        );
+        let res = execute_tool(
+            "mcp_call",
+            r#"{"server":"fake","tool":"made_up"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            res.output
+                .starts_with("ok=false err=unknown_tool server=fake tool=made_up"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.ends_with("next: call mcp_list server=fake"));
+        let res = execute_tool("mcp_list", r#"{"server":"ghost"}"#, &mut ctx).await;
+        assert!(
+            res.output
+                .starts_with("ok=false err=unknown_server server=ghost"),
+            "{}",
+            res.output
+        );
+        assert!(res
+            .output
+            .ends_with("next: use one of the configured servers: fake"));
+
+        manager.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn mcp_timeouts_and_crashes_are_axi_errors_and_the_server_recovers() {
+        let root = unique_test_root("mcp_fail");
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = crate::mcp::test_support::fake_manager("normal", Some(1), &root);
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+        ctx.mcp = Some(&manager);
+
+        let res = execute_tool("mcp_call", r#"{"server":"fake","tool":"sleep"}"#, &mut ctx).await;
+        assert!(res.is_error);
+        assert!(
+            res.output
+                .starts_with("ok=false err=mcp_timeout server=fake tool=sleep"),
+            "{}",
+            res.output
+        );
+        assert!(
+            res.output
+                .contains("raise timeout_secs in [mcp.servers.fake]"),
+            "{}",
+            res.output
+        );
+
+        let res = execute_tool("mcp_call", r#"{"server":"fake","tool":"crash"}"#, &mut ctx).await;
+        assert!(res.is_error);
+        assert!(
+            res.output
+                .starts_with("ok=false err=mcp_process_exited server=fake tool=crash"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.contains("exit code 3"), "{}", res.output);
+        assert!(
+            res.output.contains("fatal: simulated crash"),
+            "{}",
+            res.output
+        );
+
+        let res = execute_tool(
+            "mcp_call",
+            r#"{"server":"fake","tool":"echo","arguments":{"text":"ok"}}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "restarted cleanly: {}", res.output);
+
+        manager.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn delegates_cannot_reach_mcp_servers() {
+        let root = unique_test_root("mcp_delegate");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("keep.txt"), "original\n").unwrap();
+        let manager = crate::mcp::test_support::fake_manager("normal", None, &root);
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let schema = session_tool_definitions(&manager.server_names());
+        assert!(schema_tool_names(&schema).contains(&"mcp_call".to_string()));
+
+        let read_ok = || assistant_tool_call("r", "read_file", r#"{"path":"keep.txt"}"#);
+        let scripted = Arc::new(ScriptedBackend::new(vec![
+            assistant_tool_call("m1", "mcp_list", "{}"),
+            read_ok(),
+            assistant_tool_call(
+                "m2",
+                "mcp_call",
+                &json_args(
+                    json!({ "server": "fake", "tool": "echo", "arguments": { "text": "x" } }),
+                ),
+            ),
+            read_ok(),
+            assistant_tool_call(
+                "m3",
+                "mcp_inspect",
+                &json_args(json!({ "server": "fake", "tool": "echo" })),
+            ),
+            assistant_text("No MCP for me."),
+        ]));
+        let backend: Arc<dyn crate::ChatBackend + Send + Sync> = scripted.clone();
+        let mut usage = DelegateUsage::default();
+        for mode in ["readonly", "edit"] {
+            let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+            ctx.full_tool_schema = Some(&schema);
+            ctx.delegate_backend = Some(&backend);
+            ctx.delegate_usage = Some(&mut usage);
+            ctx.mcp = Some(&manager);
+            let res = execute_tool(
+                "delegate",
+                &json_args(json!({ "task": "use MCP", "mode": mode, "max_turns": 8 })),
+                &mut ctx,
+            )
+            .await;
+            assert!(!res.is_error, "{}", res.output);
+            if mode == "readonly" {
+                let results = scripted.seen_tool_results.lock().unwrap().clone();
+                assert_eq!(results.len(), 5, "{results:?}");
+                for (tool, result) in ["mcp_list", "mcp_call", "mcp_inspect"]
+                    .iter()
+                    .zip(results.iter().step_by(2))
+                {
+                    assert!(
+                        result.contains(&format!("tool `{tool}` is not permitted")),
+                        "{tool} must be refused, got: {result}"
+                    );
+                }
+                // Refill the script for the edit-mode run.
+                *scripted.turns.lock().unwrap() = vec![
+                    assistant_tool_call("m4", "mcp_list", "{}"),
+                    assistant_text("Still no MCP."),
+                ];
+            } else {
+                let results = scripted.seen_tool_results.lock().unwrap().clone();
+                assert_eq!(results.len(), 1, "{results:?}");
+                assert!(
+                    results[0].contains("tool `mcp_list` is not permitted"),
+                    "{results:?}"
+                );
+            }
+        }
+        for names in scripted.seen_schemas.lock().unwrap().iter() {
+            assert!(
+                !names.iter().any(|n| n.starts_with("mcp_")),
+                "a delegate was offered an MCP tool: {names:?}"
+            );
+        }
+        assert!(
+            manager.running_servers().await.is_empty(),
+            "no server was spawned on a delegate's behalf"
+        );
+
+        // Defense in depth: a context without MCP access refuses the tools
+        // even with no allow-list at all.
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+        let res = execute_tool("mcp_list", "{}", &mut ctx).await;
+        assert!(res.is_error);
+        assert!(
+            res.output
+                .contains("MCP servers are only reachable from the main agent"),
+            "{}",
+            res.output
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(feature = "mcp"))]
+    #[tokio::test]
+    async fn without_the_mcp_feature_no_mcp_tool_schema_or_prompt_line_exists() {
+        let raw = r#"
+            api_url = "http://127.0.0.1:1/v1"
+            model = "m"
+            [mcp.servers.filesystem]
+            command = "npx"
+        "#;
+        let cfg: crate::config::Config = toml::from_str(raw).unwrap();
+        assert!(
+            cfg.mcp.is_some(),
+            "the table still parses (and round-trips)"
+        );
+        assert!(crate::configured_mcp_servers(&cfg).is_empty());
+        let mcp = crate::SessionMcp::from_config(&cfg, Path::new("."));
+        assert!(mcp.server_names().is_empty());
+
+        let schema = session_tool_definitions(&["filesystem".to_string()]);
+        assert_eq!(schema, tool_definitions());
+        assert!(!schema_tool_names(&schema)
+            .iter()
+            .any(|n| n.starts_with("mcp_")));
+        assert_eq!(crate::mcp_prompt_line(&mcp.server_names()), None);
+
+        let root = unique_test_root("no_mcp");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        let mut cwd = root.clone();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+        ctx.mcp = Some(&mcp);
+        let res = execute_tool("mcp_list", "{}", &mut ctx).await;
+        assert!(res.is_error);
+        assert!(
+            res.output.starts_with("ok=false err=unknown_tool"),
+            "{}",
+            res.output
+        );
+        mcp.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }

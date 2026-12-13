@@ -281,6 +281,11 @@ pub(crate) struct WebState {
     /// The tool cwd of the session. It survives between turns, so a worktree
     /// entered with `checkpoint_start` stays active for the next message.
     pub(crate) cwd: tokio::sync::Mutex<PathBuf>,
+    /// File versions the agent has seen, for `edit_file`'s stale check.
+    pub(crate) files: crate::tools::FileTracker,
+    /// MCP servers of the session (an empty placeholder without `mcp`).
+    /// The set is fixed at startup, like the tool schema.
+    pub(crate) mcp: crate::SessionMcp,
 }
 
 impl WebState {
@@ -530,6 +535,10 @@ async fn serve_ui(stream: &mut TcpStream) -> Result<(), String> {
 async fn status_payload(state: &WebState) -> Value {
     let telemetry = state.telemetry.lock().await.clone();
     let (model, subagent_model) = state.models().await;
+    let (pricing, context_window) = {
+        let resolved = state.resolved().await;
+        (resolved.cfg.pricing, resolved.cfg.context_window_tokens())
+    };
     // A token is always required; kept in the payload for the UI.
     let auth_required = true;
 
@@ -548,6 +557,10 @@ async fn status_payload(state: &WebState) -> Value {
             "user_turns": telemetry.user_turns,
             "delegate_turns": telemetry.delegate_turns,
             "cache_hit_ratio_pct": telemetry.cache_hit_ratio_pct(),
+            "cost_usd": telemetry.cost_usd(pricing.as_ref()),
+            "elapsed_secs": telemetry.elapsed_secs(),
+            "context_tokens": telemetry.last_context_tokens,
+            "context_window": context_window,
         },
     })
 }
@@ -742,6 +755,84 @@ fn mask_api_key_in_toml(raw: &str) -> String {
     out
 }
 
+/// True for an MCP server `env` key that probably holds a credential.
+fn is_secret_env_key(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "KEY",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "AUTH",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
+}
+
+/// Masks a secret for display; short values are hidden completely.
+fn mask_secret(value: &str) -> String {
+    if value.trim().chars().count() <= 8 {
+        "***".to_string()
+    } else {
+        mask_api_key(value)
+    }
+}
+
+/// Masks credential-like values of `[mcp.servers.*.env]` inside a raw TOML
+/// document, like the API key: the settings panel never shows them in
+/// clear text. Values are matched as complete quoted strings.
+fn mask_mcp_secrets_in_toml(raw: &str) -> String {
+    let Ok(cfg) = crate::config::parse_config_toml(raw) else {
+        return raw.to_string();
+    };
+    let mut out = raw.to_string();
+    for server in cfg.mcp.iter().flat_map(|mcp| mcp.servers.values()) {
+        for (key, value) in &server.env {
+            if !is_secret_env_key(key) || value.trim().is_empty() || is_masked_key(value) {
+                continue;
+            }
+            let masked = mask_secret(value);
+            out = out
+                .replace(&format!("\"{value}\""), &format!("\"{masked}\""))
+                .replace(&format!("'{value}'"), &format!("'{masked}'"));
+        }
+    }
+    out
+}
+
+/// Restores MCP `env` values that come back masked from the raw editor; a
+/// masked value with no stored original is dropped rather than saved.
+fn restore_masked_mcp_env(cfg: &mut crate::config::Config, previous: &crate::config::Config) {
+    let Some(mcp) = cfg.mcp.as_mut() else {
+        return;
+    };
+    for (name, server) in mcp.servers.iter_mut() {
+        let stored = previous
+            .mcp
+            .as_ref()
+            .and_then(|mcp| mcp.servers.get(name))
+            .map(|server| &server.env);
+        let masked: Vec<String> = server
+            .env
+            .iter()
+            .filter(|(_, value)| is_masked_key(value))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in masked {
+            match stored.and_then(|env| env.get(&key)) {
+                Some(real) => {
+                    server.env.insert(key, real.clone());
+                }
+                None => {
+                    server.env.remove(&key);
+                }
+            }
+        }
+    }
+}
+
 /// True when a key value is a mask produced by [`mask_api_key`].
 fn is_masked_key(value: &str) -> bool {
     value.trim().starts_with("***")
@@ -768,13 +859,14 @@ fn restore_masked_key(cfg: &mut crate::config::Config, previous: &crate::config:
 
 /// Reads the raw configuration file of the running session.
 ///
-/// The API key inside the document is masked before it leaves the server.
+/// The API key and credential-like MCP `env` values inside the document are
+/// masked before it leaves the server.
 fn read_raw_config(state: &WebState) -> (Option<String>, Option<PathBuf>) {
     let Some(path) = state.config_path.clone() else {
         return (None, None);
     };
     let raw = std::fs::read_to_string(&path).ok();
-    let raw = raw.map(|text| mask_api_key_in_toml(&text));
+    let raw = raw.map(|text| mask_mcp_secrets_in_toml(&mask_api_key_in_toml(&text)));
     (raw, Some(path))
 }
 
@@ -1013,6 +1105,7 @@ async fn apply_raw_update(state: &WebState, raw: &str) -> Result<(), String> {
     // instead of overwriting it with the mask.
     let previous = state.resolved().await.cfg;
     restore_masked_key(&mut cfg, &previous);
+    restore_masked_mcp_env(&mut cfg, &previous);
 
     let text = crate::config::config_to_toml(&cfg)?;
     crate::config::write_config_atomically(path, &text)?;
@@ -1041,8 +1134,13 @@ async fn handle_config_update(state: &WebState, payload: &Value) -> Result<Confi
 async fn handle_slash_command(state: &WebState, input: &str) -> Option<String> {
     match input {
         "/stats" => {
+            let pricing = state.resolved().await.cfg.pricing;
             let telemetry = state.telemetry.lock().await;
-            Some(telemetry.format_stats_with_delegate())
+            Some(format!(
+                "{}\n{}",
+                telemetry.format_stats_with_delegate(),
+                telemetry.format_cost_and_time(pricing.as_ref())
+            ))
         }
         "/skills" => {
             let payload = skills_payload(state).await;
@@ -1068,12 +1166,21 @@ async fn handle_slash_command(state: &WebState, input: &str) -> Option<String> {
                 &resolved.skills_dir,
                 &state.base_cwd,
                 resolved.home_dir.as_deref(),
+                &state.mcp.server_names(),
             );
             let mut messages = state.messages.lock().await;
             messages.clear();
             messages.push(crate::system_chat_message(fresh));
             *state.cwd.lock().await = state.base_cwd.clone();
-            Some("Conversation cleared and fixed system prompt rebuilt.".to_string())
+            // Every counter of the telemetry card starts again from zero.
+            state.telemetry.lock().await.reset();
+            state.files.clear();
+            // Running MCP servers stop and their tool lists are forgotten.
+            state.mcp.shutdown_all().await;
+            Some(
+                "Conversation cleared, fixed system prompt rebuilt and telemetry zeroed."
+                    .to_string(),
+            )
         }
         _ => None,
     }
@@ -1384,6 +1491,10 @@ async fn stream_chat_turn(
         let client = Arc::clone(&*turn_state.client.read().await);
         let delegate = Arc::clone(&*turn_state.delegate.read().await);
         let mut delegate_usage = crate::delegate::DelegateUsage::default();
+        let gauge = {
+            let telemetry = turn_state.telemetry.lock().await;
+            crate::gauge::GaugeContext::new(&telemetry, &resolved.cfg)
+        };
         let result = {
             let mut tool_ctx = crate::tools::ToolContext {
                 memory: &turn_state.memory,
@@ -1399,12 +1510,15 @@ async fn stream_chat_turn(
                 delegate_usage: Some(&mut delegate_usage),
                 allowed_tools: None,
                 depth: 0,
+                file_tracker: Some(&turn_state.files),
+                mcp: Some(&turn_state.mcp),
             };
             let opts = TurnOptions {
                 tools_schema: &turn_state.tools_schema,
                 user_input: &turn_input,
                 max_iterations: resolved.cfg.max_tool_iterations,
                 session_id: Some(&turn_state.session_id),
+                gauge: Some(&gauge),
             };
             let mut observer = WebObserver { tx };
             crate::run_turn_core(
@@ -1427,12 +1541,7 @@ async fn stream_chat_turn(
             if let Ok(turn) = &result {
                 telemetry.add_turn(&turn.telemetry);
             }
-            telemetry.add_delegate_usage(
-                delegate_usage.prompt_tokens,
-                delegate_usage.cached_tokens,
-                delegate_usage.completion_tokens,
-                delegate_usage.turns,
-            );
+            telemetry.add_delegate_usage(&delegate_usage);
         }
         result
     });
@@ -1697,6 +1806,9 @@ mod tests {
             skills_dir: root.join("skills").display().to_string(),
             soul_path: root.join("SOUL.md").display().to_string(),
             memory_path: root.join("MEMORY.md").display().to_string(),
+            context_window: None,
+            pricing: None,
+            mcp: None,
         }
     }
 
@@ -1757,6 +1869,8 @@ mod tests {
             models: tokio::sync::Mutex::new((model, None)),
             config_path,
             cwd: tokio::sync::Mutex::new(root.to_path_buf()),
+            files: crate::tools::FileTracker::default(),
+            mcp: crate::SessionMcp::from_config(&test_config(root), root),
         })
     }
 
@@ -2035,6 +2149,7 @@ mod tests {
                 prompt_tokens_details: None,
                 cached_tokens: Some(3),
                 cache_read_input_tokens: None,
+                cost: None,
             }),
         )]));
         let state = test_state(&root, backend, None).await;
@@ -2060,6 +2175,78 @@ mod tests {
             "the final message must be streamed, got: {response}"
         );
         assert!(response.contains("event: done"), "got: {response}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Reads `/api/status` and returns its telemetry object.
+    async fn status_telemetry(addr: &str) -> Value {
+        let response = raw_request(addr, &get_request("/api/status", Some(TEST_TOKEN))).await;
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let status: Value = serde_json::from_str(body).unwrap();
+        status["telemetry"].clone()
+    }
+
+    #[tokio::test]
+    async fn reset_zeroes_the_telemetry_card_immediately() {
+        let root = unique_dir("chat-reset");
+        let backend = Arc::new(MockBackend::new(vec![(
+            text_message("counted"),
+            Some(Usage {
+                prompt_tokens: 1_000,
+                completion_tokens: 40,
+                prompt_tokens_details: None,
+                cached_tokens: Some(600),
+                cache_read_input_tokens: None,
+                cost: Some(0.03),
+            }),
+        )]));
+        let state = test_state(&root, backend, None).await;
+        let addr = start_server(Arc::clone(&state)).await;
+
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", "{\"message\":\"count me\"}", Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.contains("event: done"), "got: {response}");
+        let before = status_telemetry(&addr).await;
+        assert_eq!(before["prompt_tokens"], 1_000);
+        assert_eq!(before["cached_tokens"], 600);
+        assert_eq!(before["llm_turns"], 1);
+        assert_eq!(before["user_turns"], 1);
+        assert_eq!(before["context_tokens"], 1_040);
+        assert!(before["cost_usd"].as_f64().unwrap() > 0.0, "{before}");
+
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", "{\"message\":\"/reset\"}", Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.contains("telemetry zeroed"), "got: {response}");
+
+        // The very next status poll, which the UI issues right after the
+        // stream ends, already shows a clean card.
+        let after = status_telemetry(&addr).await;
+        for key in [
+            "prompt_tokens",
+            "cached_tokens",
+            "completion_tokens",
+            "llm_turns",
+            "user_turns",
+            "delegate_turns",
+            "elapsed_secs",
+            "context_tokens",
+        ] {
+            assert_eq!(after[key], 0, "{key} survived /reset: {after}");
+        }
+        assert_eq!(after["cache_hit_ratio_pct"].as_f64(), Some(0.0));
+        assert!(after["cost_usd"].is_null(), "{after}");
+        assert_eq!(
+            state.messages.lock().await.len(),
+            1,
+            "only the prefix remains"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2358,6 +2545,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn config_endpoint_masks_mcp_env_secrets_and_keeps_them_on_save() {
+        let root = unique_dir("config-mcp-mask");
+        let path = write_test_config(&root);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "{contents}\n[mcp.servers.github]\ncommand = \"npx\"\n\
+                 env = {{ GITHUB_TOKEN = \"ghp_supersecret_9q7w\", NODE_ENV = \"production\" }}\n"
+            ),
+        )
+        .unwrap();
+
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state_with_config(&root, backend, None, Some(path.clone())).await;
+        let addr = start_server(Arc::clone(&state)).await;
+        let response = raw_request(&addr, &get_request("/api/config", Some(TEST_TOKEN))).await;
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+        assert!(
+            !body.contains("ghp_supersecret_9q7w"),
+            "token leaked: {body}"
+        );
+        assert!(body.contains("***9q7w"), "body: {body}");
+        assert!(
+            body.contains("production"),
+            "non-secret values stay readable"
+        );
+
+        // Saving the masked document keeps the real token on disk.
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let raw = payload["raw_config"]
+            .as_str()
+            .unwrap()
+            .replace("test/model", "other/model");
+        let request = json!({ "raw_config": raw }).to_string();
+        let response = raw_request(
+            &addr,
+            &post_request("/api/config", &request, Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("ghp_supersecret_9q7w"), "saved: {saved}");
+        assert!(!saved.contains("***"), "no mask was written: {saved}");
+        assert!(saved.contains("other/model"), "saved: {saved}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn reset_stops_running_mcp_servers() {
+        let root = unique_dir("chat-reset-mcp");
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let mut state = test_state(&root, backend, None).await;
+        Arc::get_mut(&mut state).expect("sole owner").mcp =
+            crate::mcp::test_support::fake_manager("normal", None, &root);
+        state.mcp.list_tools("fake").await.unwrap();
+        assert_eq!(state.mcp.running_servers().await, ["fake"]);
+        let addr = start_server(Arc::clone(&state)).await;
+
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", "{\"message\":\"/reset\"}", Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.contains("telemetry zeroed"), "got: {response}");
+        assert!(
+            state.mcp.running_servers().await.is_empty(),
+            "/reset must stop the MCP processes"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn config_endpoint_writes_the_file_with_owner_only_permissions() {
@@ -2546,6 +2808,7 @@ mod tests {
             prompt_tokens_details: None,
             cached_tokens: None,
             cache_read_input_tokens: None,
+            cost: None,
         })
     }
 

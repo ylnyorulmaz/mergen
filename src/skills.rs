@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
-struct SkillSummary {
-    name: String,
+pub(crate) struct SkillSummary {
+    pub(crate) name: String,
     file_name: String,
-    description: String,
+    pub(crate) description: String,
 }
 
 /// Sanitizes a skill name to prevent path traversal, hidden files, or shell flag injection.
@@ -62,7 +62,7 @@ pub fn extract_first_comment(content: &str) -> String {
     "(no description)".to_string()
 }
 
-fn list_skills(skills_dir: &Path) -> Result<Vec<SkillSummary>, String> {
+pub(crate) fn list_skills(skills_dir: &Path) -> Result<Vec<SkillSummary>, String> {
     if !skills_dir.exists() {
         return Ok(Vec::new());
     }
