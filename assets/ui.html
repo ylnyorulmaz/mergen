@@ -267,6 +267,15 @@ textarea.toml:focus { border-color: var(--accent); }
       <h2>Worktrees</h2>
       <pre class="listing" id="wtBox">loading...</pre>
     </section>
+
+    <!-- Shown only when the server has `--features cron` (/api/cron exists). -->
+    <section id="cronCard" style="display:none">
+      <h2>Cron</h2>
+      <div class="kv"><span class="k">jobs</span><span class="v" id="cronCount">0</span></div>
+      <pre class="listing" id="cronJobs">loading...</pre>
+      <div class="kv"><span class="k">recent runs</span><span class="v"></span></div>
+      <pre class="listing" id="cronEvents">(no runs yet)</pre>
+    </section>
   </aside>
 </div>
 
@@ -529,6 +538,37 @@ async function refreshWorktrees() {
   } catch (e) { /* handled by api() */ }
 }
 
+/* Cron card. Only text nodes are written, so job names and summaries
+   (model output) can never inject markup. */
+let cronAvailable = true;
+async function refreshCron() {
+  if (!cronAvailable) return;
+  let s;
+  try {
+    s = await api("/api/cron");
+  } catch (e) {
+    if (String(e.message) === "not found") {
+      cronAvailable = false;
+      $("cronCard").style.display = "none";
+    }
+    return;
+  }
+  $("cronCard").style.display = "";
+  const jobs = s.jobs || [];
+  $("cronCount").textContent = jobs.length + "/" + (s.max_jobs || "?");
+  $("cronJobs").textContent = s.error
+    ? "error: " + s.error
+    : jobs.length
+      ? jobs.map((j) => j.id + "  " + j.schedule + "  next " + String(j.next_run || "").replace("T", " ")
+          + "  [" + j.status + "]  " + j.name).join("\n")
+      : "(no jobs)";
+  const events = s.events || [];
+  $("cronEvents").textContent = events.length
+    ? events.slice(0, 8).map((e) => String(e.finished_at || "").slice(11, 19) + "Z  " + e.status
+        + "  " + e.name + ": " + e.summary).join("\n")
+    : "(no runs yet)";
+}
+
 /* ---------- chat ---------- */
 async function send(text) {
   if (busy) return;
@@ -637,6 +677,7 @@ async function send(text) {
   $("send").disabled = false;
   refreshStatus();
   refreshSkills();
+  refreshCron();
 }
 
 /* ---------- settings ---------- */
@@ -814,6 +855,7 @@ $("gateSubmit").addEventListener("click", async () => {
   await refreshStatus();
   refreshSkills();
   refreshWorktrees();
+  refreshCron();
 });
 
 $("gateToken").addEventListener("keydown", (ev) => {
@@ -838,7 +880,9 @@ $("saveSettings").addEventListener("click", async () => {
   await refreshStatus();
   refreshSkills();
   refreshWorktrees();
+  refreshCron();
   setInterval(refreshStatus, 5000);
+  setInterval(refreshCron, 5000);
 })();
 </script>
 </body>
