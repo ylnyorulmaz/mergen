@@ -283,6 +283,9 @@ pub(crate) struct WebState {
     pub(crate) cwd: tokio::sync::Mutex<PathBuf>,
     /// File versions the agent has seen, for `edit_file`'s stale check.
     pub(crate) files: crate::tools::FileTracker,
+    /// MCP servers of the session (an empty placeholder without `mcp`).
+    /// The set is fixed at startup, like the tool schema.
+    pub(crate) mcp: crate::SessionMcp,
 }
 
 impl WebState {
@@ -752,6 +755,84 @@ fn mask_api_key_in_toml(raw: &str) -> String {
     out
 }
 
+/// True for an MCP server `env` key that probably holds a credential.
+fn is_secret_env_key(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "KEY",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "AUTH",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
+}
+
+/// Masks a secret for display; short values are hidden completely.
+fn mask_secret(value: &str) -> String {
+    if value.trim().chars().count() <= 8 {
+        "***".to_string()
+    } else {
+        mask_api_key(value)
+    }
+}
+
+/// Masks credential-like values of `[mcp.servers.*.env]` inside a raw TOML
+/// document, like the API key: the settings panel never shows them in
+/// clear text. Values are matched as complete quoted strings.
+fn mask_mcp_secrets_in_toml(raw: &str) -> String {
+    let Ok(cfg) = crate::config::parse_config_toml(raw) else {
+        return raw.to_string();
+    };
+    let mut out = raw.to_string();
+    for server in cfg.mcp.iter().flat_map(|mcp| mcp.servers.values()) {
+        for (key, value) in &server.env {
+            if !is_secret_env_key(key) || value.trim().is_empty() || is_masked_key(value) {
+                continue;
+            }
+            let masked = mask_secret(value);
+            out = out
+                .replace(&format!("\"{value}\""), &format!("\"{masked}\""))
+                .replace(&format!("'{value}'"), &format!("'{masked}'"));
+        }
+    }
+    out
+}
+
+/// Restores MCP `env` values that come back masked from the raw editor; a
+/// masked value with no stored original is dropped rather than saved.
+fn restore_masked_mcp_env(cfg: &mut crate::config::Config, previous: &crate::config::Config) {
+    let Some(mcp) = cfg.mcp.as_mut() else {
+        return;
+    };
+    for (name, server) in mcp.servers.iter_mut() {
+        let stored = previous
+            .mcp
+            .as_ref()
+            .and_then(|mcp| mcp.servers.get(name))
+            .map(|server| &server.env);
+        let masked: Vec<String> = server
+            .env
+            .iter()
+            .filter(|(_, value)| is_masked_key(value))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in masked {
+            match stored.and_then(|env| env.get(&key)) {
+                Some(real) => {
+                    server.env.insert(key, real.clone());
+                }
+                None => {
+                    server.env.remove(&key);
+                }
+            }
+        }
+    }
+}
+
 /// True when a key value is a mask produced by [`mask_api_key`].
 fn is_masked_key(value: &str) -> bool {
     value.trim().starts_with("***")
@@ -778,13 +859,14 @@ fn restore_masked_key(cfg: &mut crate::config::Config, previous: &crate::config:
 
 /// Reads the raw configuration file of the running session.
 ///
-/// The API key inside the document is masked before it leaves the server.
+/// The API key and credential-like MCP `env` values inside the document are
+/// masked before it leaves the server.
 fn read_raw_config(state: &WebState) -> (Option<String>, Option<PathBuf>) {
     let Some(path) = state.config_path.clone() else {
         return (None, None);
     };
     let raw = std::fs::read_to_string(&path).ok();
-    let raw = raw.map(|text| mask_api_key_in_toml(&text));
+    let raw = raw.map(|text| mask_mcp_secrets_in_toml(&mask_api_key_in_toml(&text)));
     (raw, Some(path))
 }
 
@@ -1023,6 +1105,7 @@ async fn apply_raw_update(state: &WebState, raw: &str) -> Result<(), String> {
     // instead of overwriting it with the mask.
     let previous = state.resolved().await.cfg;
     restore_masked_key(&mut cfg, &previous);
+    restore_masked_mcp_env(&mut cfg, &previous);
 
     let text = crate::config::config_to_toml(&cfg)?;
     crate::config::write_config_atomically(path, &text)?;
@@ -1083,6 +1166,7 @@ async fn handle_slash_command(state: &WebState, input: &str) -> Option<String> {
                 &resolved.skills_dir,
                 &state.base_cwd,
                 resolved.home_dir.as_deref(),
+                &state.mcp.server_names(),
             );
             let mut messages = state.messages.lock().await;
             messages.clear();
@@ -1091,6 +1175,8 @@ async fn handle_slash_command(state: &WebState, input: &str) -> Option<String> {
             // Every counter of the telemetry card starts again from zero.
             state.telemetry.lock().await.reset();
             state.files.clear();
+            // Running MCP servers stop and their tool lists are forgotten.
+            state.mcp.shutdown_all().await;
             Some(
                 "Conversation cleared, fixed system prompt rebuilt and telemetry zeroed."
                     .to_string(),
@@ -1425,6 +1511,7 @@ async fn stream_chat_turn(
                 allowed_tools: None,
                 depth: 0,
                 file_tracker: Some(&turn_state.files),
+                mcp: Some(&turn_state.mcp),
             };
             let opts = TurnOptions {
                 tools_schema: &turn_state.tools_schema,
@@ -1721,6 +1808,7 @@ mod tests {
             memory_path: root.join("MEMORY.md").display().to_string(),
             context_window: None,
             pricing: None,
+            mcp: None,
         }
     }
 
@@ -1782,6 +1870,7 @@ mod tests {
             config_path,
             cwd: tokio::sync::Mutex::new(root.to_path_buf()),
             files: crate::tools::FileTracker::default(),
+            mcp: crate::SessionMcp::from_config(&test_config(root), root),
         })
     }
 
@@ -2453,6 +2542,81 @@ mod tests {
         let resolved = state.resolved().await;
         assert_eq!(resolved.cfg.model, "deepseek-chat");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn config_endpoint_masks_mcp_env_secrets_and_keeps_them_on_save() {
+        let root = unique_dir("config-mcp-mask");
+        let path = write_test_config(&root);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "{contents}\n[mcp.servers.github]\ncommand = \"npx\"\n\
+                 env = {{ GITHUB_TOKEN = \"ghp_supersecret_9q7w\", NODE_ENV = \"production\" }}\n"
+            ),
+        )
+        .unwrap();
+
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state_with_config(&root, backend, None, Some(path.clone())).await;
+        let addr = start_server(Arc::clone(&state)).await;
+        let response = raw_request(&addr, &get_request("/api/config", Some(TEST_TOKEN))).await;
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+        assert!(
+            !body.contains("ghp_supersecret_9q7w"),
+            "token leaked: {body}"
+        );
+        assert!(body.contains("***9q7w"), "body: {body}");
+        assert!(
+            body.contains("production"),
+            "non-secret values stay readable"
+        );
+
+        // Saving the masked document keeps the real token on disk.
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let raw = payload["raw_config"]
+            .as_str()
+            .unwrap()
+            .replace("test/model", "other/model");
+        let request = json!({ "raw_config": raw }).to_string();
+        let response = raw_request(
+            &addr,
+            &post_request("/api/config", &request, Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("ghp_supersecret_9q7w"), "saved: {saved}");
+        assert!(!saved.contains("***"), "no mask was written: {saved}");
+        assert!(saved.contains("other/model"), "saved: {saved}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn reset_stops_running_mcp_servers() {
+        let root = unique_dir("chat-reset-mcp");
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let mut state = test_state(&root, backend, None).await;
+        Arc::get_mut(&mut state).expect("sole owner").mcp =
+            crate::mcp::test_support::fake_manager("normal", None, &root);
+        state.mcp.list_tools("fake").await.unwrap();
+        assert_eq!(state.mcp.running_servers().await, ["fake"]);
+        let addr = start_server(Arc::clone(&state)).await;
+
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", "{\"message\":\"/reset\"}", Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.contains("telemetry zeroed"), "got: {response}");
+        assert!(
+            state.mcp.running_servers().await.is_empty(),
+            "/reset must stop the MCP processes"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

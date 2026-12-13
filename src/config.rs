@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(crate) const DEFAULT_CONFIG_FILE: &str = "mergen.toml";
@@ -47,6 +48,35 @@ pub(crate) struct Config {
     /// Optional USD prices used to estimate the session cost in the gauge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pricing: Option<PricingConfig>,
+    /// MCP servers (`[mcp.servers.<name>]`). Parsed and written back by every
+    /// build so the settings panel never drops the table, but only a binary
+    /// built with `--features mcp` starts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mcp: Option<McpConfig>,
+}
+
+/// The `[mcp]` table.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub(crate) struct McpConfig {
+    /// Servers by name; a `BTreeMap` keeps their order deterministic.
+    #[serde(default)]
+    pub(crate) servers: BTreeMap<String, McpServerConfig>,
+}
+
+/// One stdio MCP server (`[mcp.servers.<name>]`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub(crate) struct McpServerConfig {
+    /// Executable to spawn, e.g. `npx`.
+    pub(crate) command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) args: Vec<String>,
+    /// The only variables the server gets besides `PATH`, `HOME`, `LANG`
+    /// and `TMPDIR`; nothing else from Mergen's environment is inherited.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) env: BTreeMap<String, String>,
+    /// Timeout of `initialize`, `tools/list` and `tools/call` (default 30 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) timeout_secs: Option<u64>,
 }
 
 /// Context window assumed when `context_window` is not configured.
@@ -536,6 +566,7 @@ pub(crate) fn discover_and_load_config() -> Result<ResolvedConfig, String> {
             memory_path: default_memory_path(),
             context_window: None,
             pricing: None,
+            mcp: None,
         };
         return Ok(ResolvedConfig {
             db_path: resolve_path_relative_to(&base_dir, &cfg.db_path),
@@ -671,6 +702,7 @@ mod tests {
             memory_path: String::new(),
             context_window: None,
             pricing: None,
+            mcp: None,
         };
 
         std::env::set_var("MERGEN_SUBAGENT_MODEL", "anthropic/claude-haiku");
@@ -700,6 +732,11 @@ mod tests {
                     "input_per_mtok",
                     "cached_input_per_mtok",
                     "output_per_mtok",
+                    "[mcp.servers.",
+                    "command =",
+                    "args =",
+                    "env =",
+                    "timeout_secs =",
                 ] {
                     if let Some(rest) = line.strip_prefix("# ") {
                         if rest.starts_with(key) {
@@ -728,9 +765,27 @@ mod tests {
         assert_eq!(reparsed.pricing, cfg.pricing);
         assert_eq!(reparsed.context_window, Some(200_000));
 
+        // The `[mcp.servers.*]` example parses and survives the round trip,
+        // in every build: a binary without `--features mcp` must not drop it.
+        let servers = &cfg.mcp.as_ref().expect("mcp table").servers;
+        let fs = servers.get("filesystem").expect("filesystem server");
+        assert_eq!(fs.command, "npx");
+        assert_eq!(
+            fs.args,
+            ["-y", "@modelcontextprotocol/server-filesystem", "."]
+        );
+        assert_eq!(
+            fs.env.get("NODE_ENV").map(String::as_str),
+            Some("production")
+        );
+        assert_eq!(fs.timeout_secs, Some(30));
+        assert_eq!(reparsed.mcp, cfg.mcp);
+
         let plain: Config = toml::from_str(example).unwrap();
         assert!(plain.pricing.is_none());
         assert_eq!(plain.context_window, None);
         assert!(!toml::to_string_pretty(&plain).unwrap().contains("pricing"));
+        assert!(plain.mcp.is_none());
+        assert!(!toml::to_string_pretty(&plain).unwrap().contains("mcp"));
     }
 }
