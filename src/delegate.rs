@@ -35,6 +35,10 @@ pub(crate) const DEFAULT_DELEGATE_MAX_TURNS: u32 = 6;
 /// Hard ceiling on delegate turns; requests above this are clamped.
 pub(crate) const MAX_DELEGATE_MAX_TURNS: u32 = 12;
 
+/// Maximum sub-agent nesting depth. The main agent runs at depth 0 and may
+/// delegate; a delegate runs at depth 1 and may not.
+pub(crate) const MAX_DELEGATE_DEPTH: u8 = 1;
+
 /// Maximum characters of the delegate's final report returned to the parent.
 const MAX_REPORT_CHARS: usize = 4_000;
 

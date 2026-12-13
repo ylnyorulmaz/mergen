@@ -359,6 +359,139 @@ pub(crate) trait ChatBackend: Send + Sync {
     ) -> ChatFuture<'a>;
 }
 
+/// A classified failure of a chat-completions request.
+///
+/// The variant decides whether the request is retried: only [`LlmError::Retryable`]
+/// is, so a bad key or a malformed request fails fast instead of burning
+/// attempts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LlmError {
+    /// Rate limit (429), timeout (408), server error (5xx) or a transient
+    /// network failure. `retry_after` carries the server's `Retry-After` hint.
+    Retryable {
+        message: String,
+        retry_after: Option<Duration>,
+    },
+    /// 401/403: the key is missing, invalid or lacks access. Never retried.
+    Auth(String),
+    /// Any other 4xx: the request itself is wrong. Never retried.
+    BadRequest(String),
+    /// The provider answered 2xx but the body was not a usable response.
+    Parse(String),
+    /// A local problem such as a missing API key. Never retried.
+    Config(String),
+}
+
+impl LlmError {
+    /// Classifies a non-success HTTP status.
+    pub(crate) fn from_status(
+        status: reqwest::StatusCode,
+        body: &str,
+        retry_after: Option<Duration>,
+    ) -> Self {
+        let preview: String = body.chars().take(500).collect();
+        let message = format!("LLM API error ({status}): {preview}");
+        match status.as_u16() {
+            401 | 403 => LlmError::Auth(message),
+            408 | 429 | 500..=599 => LlmError::Retryable {
+                message,
+                retry_after,
+            },
+            _ => LlmError::BadRequest(message),
+        }
+    }
+}
+
+impl std::fmt::Display for LlmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LlmError::Retryable { message, .. }
+            | LlmError::Auth(message)
+            | LlmError::BadRequest(message)
+            | LlmError::Parse(message)
+            | LlmError::Config(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Retry schedule for transient LLM failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RetryPolicy {
+    /// Total attempts, the first one included.
+    pub(crate) max_attempts: u32,
+    /// Delay before the first retry; doubled on every further retry.
+    pub(crate) base_delay: Duration,
+    /// Upper bound for the exponential delay.
+    pub(crate) max_delay: Duration,
+    /// Upper bound for a server-provided `Retry-After`.
+    pub(crate) max_retry_after: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(500),
+            max_delay: Duration::from_secs(8),
+            max_retry_after: Duration::from_secs(30),
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Delay before retry number `retry` (0-based).
+    ///
+    /// A `Retry-After` hint wins (capped). Otherwise the delay grows
+    /// exponentially and gets "equal jitter": a random point in the upper half
+    /// of the window, so concurrent clients do not retry in lockstep.
+    pub(crate) fn delay_for(&self, retry: u32, retry_after: Option<Duration>) -> Duration {
+        if let Some(hint) = retry_after {
+            return hint.min(self.max_retry_after);
+        }
+        let factor = 1u32.checked_shl(retry.min(16)).unwrap_or(u32::MAX);
+        let window = self
+            .base_delay
+            .checked_mul(factor)
+            .unwrap_or(self.max_delay)
+            .min(self.max_delay);
+        let half = window / 2;
+        half + half.mul_f64(jitter_unit())
+    }
+}
+
+/// A pseudo-random number in `[0, 1)` for retry jitter.
+///
+/// `RandomState` is seeded from the OS, so no extra crate is needed.
+fn jitter_unit() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(SEQ.fetch_add(1, Ordering::Relaxed));
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default(),
+    );
+    (hasher.finish() >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Parses a `Retry-After` header given in seconds. HTTP-date values are not
+/// supported and fall back to the exponential schedule.
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let seconds: f64 = raw.trim().parse().ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
+}
+
+/// Time allowed to establish the TCP/TLS connection to the provider.
+const LLM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest silence allowed between two reads of the response; a long
+/// generation that keeps sending data is never cut off.
+const LLM_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub(crate) struct LlmClient {
     http: reqwest::Client,
     endpoint: String,
@@ -367,6 +500,7 @@ pub(crate) struct LlmClient {
     model: String,
     /// Whether the endpoint is OpenRouter and therefore supports `session_id` sticky routing.
     is_openrouter: bool,
+    retry: RetryPolicy,
 }
 
 impl LlmClient {
@@ -377,9 +511,12 @@ impl LlmClient {
                 return Err(err);
             }
         }
+        // A custom `api_key_env` must not leak into `bash_exec` children either.
+        tools::register_secret_env_var(&cfg.api_key_env);
 
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
+            .connect_timeout(LLM_CONNECT_TIMEOUT)
+            .read_timeout(LLM_READ_TIMEOUT)
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
 
@@ -390,6 +527,7 @@ impl LlmClient {
             api_key_error,
             model: cfg.model.clone(),
             is_openrouter: is_openrouter_endpoint(&cfg.api_url),
+            retry: RetryPolicy::default(),
         })
     }
 
@@ -405,17 +543,58 @@ impl LlmClient {
             api_key_error: self.api_key_error.clone(),
             model: self.model.clone(),
             is_openrouter: self.is_openrouter,
+            retry: self.retry,
         }
     }
 
-    async fn chat_impl(
+    /// Sends the request, retrying transient failures with jittered
+    /// exponential backoff. Auth and request errors are returned at once.
+    async fn chat_with_retry(
         &self,
         messages: &[ChatMessage],
         tools_schema: &Value,
         session_id: Option<&str>,
-    ) -> Result<(ChatMessage, Option<Usage>), String> {
+    ) -> Result<(ChatMessage, Option<Usage>), LlmError> {
+        let attempts = self.retry.max_attempts.max(1);
+        let mut retry = 0u32;
+        loop {
+            match self.chat_once(messages, tools_schema, session_id).await {
+                Ok(ok) => return Ok(ok),
+                Err(LlmError::Retryable {
+                    message,
+                    retry_after,
+                }) => {
+                    if retry + 1 >= attempts {
+                        return Err(LlmError::Retryable {
+                            message: format!("{message} (gave up after {attempts} attempts)"),
+                            retry_after,
+                        });
+                    }
+                    let delay = self.retry.delay_for(retry, retry_after);
+                    eprintln!(
+                        "[llm] transient error, retry {}/{} in {:.1}s: {}",
+                        retry + 1,
+                        attempts - 1,
+                        delay.as_secs_f64(),
+                        first_line_preview(&message, 160)
+                    );
+                    tokio::time::sleep(delay).await;
+                    retry += 1;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+    }
+
+    /// Performs exactly one chat-completions request.
+    async fn chat_once(
+        &self,
+        messages: &[ChatMessage],
+        tools_schema: &Value,
+        session_id: Option<&str>,
+    ) -> Result<(ChatMessage, Option<Usage>), LlmError> {
         if let Some(err) = &self.api_key_error {
-            return Err(err.clone());
+            return Err(LlmError::Config(err.clone()));
         }
 
         // `session_id` is an OpenRouter-specific extension: other providers
@@ -439,31 +618,39 @@ impl LlmClient {
             req = req.bearer_auth(key);
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("HTTP request to {} failed: {e}", self.endpoint))?;
+        let resp = req.send().await.map_err(|e| {
+            let message = format!("HTTP request to {} failed: {e}", self.endpoint);
+            if e.is_builder() {
+                LlmError::Config(message)
+            } else {
+                // Connect failures, timeouts and dropped connections are transient.
+                LlmError::Retryable {
+                    message,
+                    retry_after: None,
+                }
+            }
+        })?;
 
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("failed to read HTTP response body: {e}"))?;
+        let retry_after = parse_retry_after(resp.headers());
+        let text = resp.text().await.map_err(|e| LlmError::Retryable {
+            message: format!("failed to read HTTP response body: {e}"),
+            retry_after: None,
+        })?;
 
         if !status.is_success() {
-            let preview: String = text.chars().take(500).collect();
-            return Err(format!("LLM API error ({status}): {preview}"));
+            return Err(LlmError::from_status(status, &text, retry_after));
         }
 
         let parsed: ChatCompletionResponse = serde_json::from_str(&text)
-            .map_err(|e| format!("failed to parse LLM JSON response: {e}"))?;
+            .map_err(|e| LlmError::Parse(format!("failed to parse LLM JSON response: {e}")))?;
 
         let message = parsed
             .choices
             .into_iter()
             .next()
             .map(|c| c.message)
-            .ok_or_else(|| "LLM returned empty `choices` array".to_string())?;
+            .ok_or_else(|| LlmError::Parse("LLM returned empty `choices` array".to_string()))?;
 
         Ok((message, parsed.usage))
     }
@@ -476,7 +663,11 @@ impl ChatBackend for LlmClient {
         tools_schema: &'a Value,
         session_id: Option<&'a str>,
     ) -> ChatFuture<'a> {
-        Box::pin(self.chat_impl(messages, tools_schema, session_id))
+        Box::pin(async move {
+            self.chat_with_retry(messages, tools_schema, session_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
     }
 }
 
@@ -1038,7 +1229,11 @@ where
             };
 
             observer.on_tool_finish(&call.id, &call.function.name, &exec.output, exec.is_error);
-            observer.on_tool_args(&call.function.name, &call.function.arguments);
+            // Only calls that actually ran are reported, so a rejected or
+            // failed write never shows up as a modified file.
+            if !exec.is_error {
+                observer.on_tool_args(&call.function.name, &call.function.arguments);
+            }
 
             if exec.is_error {
                 tripped = loop_breaker.record_error(
@@ -1082,6 +1277,81 @@ where
         "reached max tool iterations ({}) without final response",
         opts.max_iterations
     ))
+}
+
+/// Immutable inputs shared by every interactive / one-shot CLI turn.
+pub(crate) struct CliTurnEnv<'a> {
+    pub(crate) memory: &'a MemoryStore,
+    pub(crate) skills_dir: &'a Path,
+    pub(crate) planning_dir: &'a Path,
+    pub(crate) workspace_root: &'a Path,
+    pub(crate) home_dir: Option<&'a Path>,
+    pub(crate) max_output_lines: usize,
+    pub(crate) max_output_chars: usize,
+    pub(crate) max_iterations: usize,
+    pub(crate) tools_schema: &'a Value,
+    pub(crate) delegate_backend: &'a Arc<dyn ChatBackend + Send + Sync>,
+    pub(crate) session_id: &'a str,
+}
+
+/// Runs one CLI turn and merges its delegate usage into the session totals.
+///
+/// The delegate sink is created fresh for every turn: earlier turns are
+/// already part of `session_telemetry`, so a long-lived sink would add them
+/// again on every turn.
+pub(crate) async fn run_cli_turn<B, O>(
+    client: &B,
+    env: &CliTurnEnv<'_>,
+    messages: &mut Vec<ChatMessage>,
+    cwd: &mut PathBuf,
+    user_input: &str,
+    session_telemetry: &mut SessionTelemetry,
+    observer: &mut O,
+) -> Result<TurnOutcome, String>
+where
+    B: ChatBackend + ?Sized,
+    O: TurnObserver + ?Sized,
+{
+    let mut delegate_usage = delegate::DelegateUsage::default();
+    let result = {
+        let mut tool_ctx = ToolContext {
+            memory: env.memory,
+            skills_dir: env.skills_dir,
+            planning_dir: env.planning_dir,
+            cwd,
+            max_output_lines: env.max_output_lines,
+            max_output_chars: env.max_output_chars,
+            workspace_root: env.workspace_root,
+            home_dir: env.home_dir,
+            full_tool_schema: Some(env.tools_schema),
+            delegate_backend: Some(env.delegate_backend),
+            delegate_usage: Some(&mut delegate_usage),
+            allowed_tools: None,
+            depth: 0,
+        };
+        run_agent_turn(
+            client,
+            messages,
+            &mut tool_ctx,
+            &TurnOptions {
+                tools_schema: env.tools_schema,
+                user_input,
+                max_iterations: env.max_iterations,
+                session_id: Some(env.session_id),
+            },
+            session_telemetry,
+            observer,
+            None,
+        )
+        .await
+    };
+    session_telemetry.add_delegate_usage(
+        delegate_usage.prompt_tokens,
+        delegate_usage.cached_tokens,
+        delegate_usage.completion_tokens,
+        delegate_usage.turns,
+    );
+    result
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1258,12 +1528,13 @@ async fn run_web_mode(host: &str, port: u16) -> Result<(), String> {
         client: tokio::sync::RwLock::new(client),
         delegate: tokio::sync::RwLock::new(delegate),
         tools_schema,
-        base_cwd,
+        base_cwd: base_cwd.clone(),
         session_id,
         telemetry: tokio::sync::Mutex::new(SessionTelemetry::default()),
         messages: tokio::sync::Mutex::new(vec![system_chat_message(system_prompt)]),
         config: tokio::sync::Mutex::new(web_config),
         config_path: config::discover_config_path(),
+        cwd: tokio::sync::Mutex::new(base_cwd.clone()),
     });
 
     web::serve(state).await
@@ -1378,45 +1649,31 @@ async fn run() -> Result<(), String> {
             }
             _ => Arc::new(client.clone_for_delegate()),
         };
-    let mut delegate_usage = delegate::DelegateUsage::default();
+    let turn_env = CliTurnEnv {
+        memory: &memory_store,
+        skills_dir: &resolved.skills_dir,
+        planning_dir: &planning_dir,
+        workspace_root: &base_cwd,
+        home_dir: resolved.home_dir.as_deref(),
+        max_output_lines,
+        max_output_chars,
+        max_iterations: resolved.cfg.max_tool_iterations,
+        tools_schema: &tools_schema,
+        delegate_backend: &delegate_client,
+        session_id: &session_id,
+    };
 
     if let CliMode::OneShot(prompt) = mode {
-        {
-            let mut tool_ctx = ToolContext {
-                memory: &memory_store,
-                skills_dir: &resolved.skills_dir,
-                planning_dir: &planning_dir,
-                cwd: &mut active_cwd,
-                max_output_lines,
-                max_output_chars,
-                workspace_root: &base_cwd,
-                home_dir: resolved.home_dir.as_deref(),
-                full_tool_schema: Some(&tools_schema),
-                delegate_backend: Some(&delegate_client),
-                delegate_usage: Some(&mut delegate_usage),
-            };
-            run_agent_turn(
-                &client,
-                &mut messages,
-                &mut tool_ctx,
-                &TurnOptions {
-                    tools_schema: &tools_schema,
-                    user_input: &prompt,
-                    max_iterations: resolved.cfg.max_tool_iterations,
-                    session_id: Some(&session_id),
-                },
-                &mut session_telemetry,
-                &mut observer,
-                None,
-            )
-            .await?;
-        }
-        session_telemetry.add_delegate_usage(
-            delegate_usage.prompt_tokens,
-            delegate_usage.cached_tokens,
-            delegate_usage.completion_tokens,
-            delegate_usage.turns,
-        );
+        run_cli_turn(
+            &client,
+            &turn_env,
+            &mut messages,
+            &mut active_cwd,
+            &prompt,
+            &mut session_telemetry,
+            &mut observer,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1502,45 +1759,19 @@ async fn run() -> Result<(), String> {
                         "[resume] Loading checkpoint #{}: `{}` (last step: {}) into user turn...",
                         cp.id, cp.task, cp.step
                     );
+                    if let Err(err) = run_cli_turn(
+                        &client,
+                        &turn_env,
+                        &mut messages,
+                        &mut active_cwd,
+                        &resume_prompt,
+                        &mut session_telemetry,
+                        &mut observer,
+                    )
+                    .await
                     {
-                        let mut tool_ctx = ToolContext {
-                            memory: &memory_store,
-                            skills_dir: &resolved.skills_dir,
-                            planning_dir: &planning_dir,
-                            cwd: &mut active_cwd,
-                            max_output_lines,
-                            max_output_chars,
-                            workspace_root: &base_cwd,
-                            home_dir: resolved.home_dir.as_deref(),
-                            full_tool_schema: Some(&tools_schema),
-                            delegate_backend: Some(&delegate_client),
-                            delegate_usage: Some(&mut delegate_usage),
-                        };
-                        if let Err(err) = run_agent_turn(
-                            &client,
-                            &mut messages,
-                            &mut tool_ctx,
-                            &TurnOptions {
-                                tools_schema: &tools_schema,
-                                user_input: &resume_prompt,
-                                max_iterations: resolved.cfg.max_tool_iterations,
-                                session_id: Some(&session_id),
-                            },
-                            &mut session_telemetry,
-                            &mut observer,
-                            None,
-                        )
-                        .await
-                        {
-                            eprintln!("[error] {err}");
-                        }
+                        eprintln!("[error] {err}");
                     }
-                    session_telemetry.add_delegate_usage(
-                        delegate_usage.prompt_tokens,
-                        delegate_usage.cached_tokens,
-                        delegate_usage.completion_tokens,
-                        delegate_usage.turns,
-                    );
                 }
                 Ok(None) => println!("(no in_progress checkpoints found to resume)"),
                 Err(e) => eprintln!("[resume error] {e}"),
@@ -1574,45 +1805,19 @@ async fn run() -> Result<(), String> {
                 Err(e) => eprintln!("[checkpoints error] {e}"),
             },
             _ => {
+                if let Err(err) = run_cli_turn(
+                    &client,
+                    &turn_env,
+                    &mut messages,
+                    &mut active_cwd,
+                    input,
+                    &mut session_telemetry,
+                    &mut observer,
+                )
+                .await
                 {
-                    let mut tool_ctx = ToolContext {
-                        memory: &memory_store,
-                        skills_dir: &resolved.skills_dir,
-                        planning_dir: &planning_dir,
-                        cwd: &mut active_cwd,
-                        max_output_lines,
-                        max_output_chars,
-                        workspace_root: &base_cwd,
-                        home_dir: resolved.home_dir.as_deref(),
-                        full_tool_schema: Some(&tools_schema),
-                        delegate_backend: Some(&delegate_client),
-                        delegate_usage: Some(&mut delegate_usage),
-                    };
-                    if let Err(err) = run_agent_turn(
-                        &client,
-                        &mut messages,
-                        &mut tool_ctx,
-                        &TurnOptions {
-                            tools_schema: &tools_schema,
-                            user_input: input,
-                            max_iterations: resolved.cfg.max_tool_iterations,
-                            session_id: Some(&session_id),
-                        },
-                        &mut session_telemetry,
-                        &mut observer,
-                        None,
-                    )
-                    .await
-                    {
-                        eprintln!("[error] {err}");
-                    }
+                    eprintln!("[error] {err}");
                 }
-                session_telemetry.add_delegate_usage(
-                    delegate_usage.prompt_tokens,
-                    delegate_usage.cached_tokens,
-                    delegate_usage.completion_tokens,
-                    delegate_usage.turns,
-                );
             }
         }
     }
@@ -2102,5 +2307,409 @@ mod tests {
         );
 
         std::env::remove_var("MERGEN_TEST_KEY");
+    }
+
+    // ------------------------------------------------------------------
+    // Adversarial suite 3 (LLM side): retry and backoff.
+    // ------------------------------------------------------------------
+
+    /// One scripted HTTP reply: status, extra headers, body.
+    pub(crate) type ScriptedReply = (u16, Vec<(&'static str, String)>, String);
+
+    /// A mock chat-completions server that answers each request with the next
+    /// scripted reply (the last one repeats) and records every request body.
+    pub(crate) async fn spawn_scripted_server(
+        replies: Vec<ScriptedReply>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let mut served = 0usize;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body = loop {
+                    let n = match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    let Some(idx) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..idx]).to_string();
+                    let content_len = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() - (idx + 4) >= content_len {
+                        break Some(String::from_utf8_lossy(&buf[idx + 4..]).to_string());
+                    }
+                };
+                let Some(body) = body else { continue };
+                recorded.lock().unwrap().push(body);
+                let (status, headers, reply_body) = replies[served.min(replies.len() - 1)].clone();
+                served += 1;
+                let mut extra = String::new();
+                for (name, value) in headers {
+                    extra.push_str(&format!("{name}: {value}\r\n"));
+                }
+                let response = format!(
+                    "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\n{extra}\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
+                    reply_body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/v1"), bodies)
+    }
+
+    pub(crate) const OK_CHAT_BODY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#;
+
+    fn retry_test_client(url: &str, attempts: u32) -> LlmClient {
+        let cfg = Config {
+            api_url: url.to_string(),
+            api_key_env: "MERGEN_RETRY_TEST_KEY_UNSET".to_string(),
+            api_key: Some("test-key".to_string()),
+            model: "test/model".to_string(),
+            subagent_model: None,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            max_tool_iterations: 20,
+            db_path: String::new(),
+            skills_dir: String::new(),
+            soul_path: String::new(),
+            memory_path: String::new(),
+        };
+        let mut client = LlmClient::from_config(&cfg, true).expect("client");
+        client.retry = RetryPolicy {
+            max_attempts: attempts,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(5),
+            max_retry_after: Duration::from_millis(50),
+        };
+        client
+    }
+
+    fn hello() -> Vec<ChatMessage> {
+        vec![ChatMessage {
+            role: "user".to_string(),
+            content: Some("hello".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }]
+    }
+
+    #[tokio::test]
+    async fn llm_client_retries_a_429_and_then_succeeds() {
+        let (url, bodies) = spawn_scripted_server(vec![
+            (
+                429,
+                vec![("Retry-After", "0".to_string())],
+                r#"{"error":"rate limited"}"#.to_string(),
+            ),
+            (200, vec![], OK_CHAT_BODY.to_string()),
+        ])
+        .await;
+        let client = retry_test_client(&url, 4);
+        let (msg, usage) = client
+            .chat(&hello(), &serde_json::json!([]), None)
+            .await
+            .expect("the retry must recover");
+        assert_eq!(msg.content.as_deref(), Some("ok"));
+        assert_eq!(usage.map(|u| u.prompt_tokens), Some(3));
+        assert_eq!(bodies.lock().unwrap().len(), 2, "exactly one retry");
+    }
+
+    #[tokio::test]
+    async fn llm_client_retries_5xx_and_gives_up_after_max_attempts() {
+        let (url, bodies) =
+            spawn_scripted_server(vec![(503, vec![], "upstream overloaded".to_string())]).await;
+        let client = retry_test_client(&url, 3);
+        let err = client
+            .chat(&hello(), &serde_json::json!([]), None)
+            .await
+            .expect_err("a persistent 503 must fail");
+        assert!(err.contains("503"), "{err}");
+        assert!(err.contains("gave up after 3 attempts"), "{err}");
+        assert_eq!(bodies.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn llm_client_never_retries_400_401_or_403() {
+        for status in [400u16, 401, 403, 404, 422] {
+            let (url, bodies) =
+                spawn_scripted_server(vec![(status, vec![], r#"{"error":"nope"}"#.to_string())])
+                    .await;
+            let client = retry_test_client(&url, 5);
+            let err = client
+                .chat(&hello(), &serde_json::json!([]), None)
+                .await
+                .expect_err("must fail");
+            assert!(err.contains(&status.to_string()), "{err}");
+            assert!(
+                !err.contains("gave up"),
+                "{status} must not be retried: {err}"
+            );
+            assert_eq!(
+                bodies.lock().unwrap().len(),
+                1,
+                "status {status} must be sent exactly once"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_client_does_not_retry_an_unparseable_success_body() {
+        let (url, bodies) =
+            spawn_scripted_server(vec![(200, vec![], "this is not json".to_string())]).await;
+        let client = retry_test_client(&url, 4);
+        let err = client
+            .chat(&hello(), &serde_json::json!([]), None)
+            .await
+            .expect_err("must fail");
+        assert!(err.contains("failed to parse"), "{err}");
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn llm_client_retries_connection_failures() {
+        // Nothing listens on port 1.
+        let client = retry_test_client("http://127.0.0.1:1/v1", 2);
+        let err = client
+            .chat(&hello(), &serde_json::json!([]), None)
+            .await
+            .expect_err("must fail");
+        assert!(err.contains("gave up after 2 attempts"), "{err}");
+    }
+
+    #[test]
+    fn llm_errors_are_classified_by_status() {
+        use reqwest::StatusCode;
+        let class = |code: u16| match LlmError::from_status(
+            StatusCode::from_u16(code).unwrap(),
+            "body",
+            None,
+        ) {
+            LlmError::Retryable { .. } => "retry",
+            LlmError::Auth(_) => "auth",
+            LlmError::BadRequest(_) => "bad",
+            LlmError::Parse(_) => "parse",
+            LlmError::Config(_) => "config",
+        };
+        assert_eq!(class(429), "retry");
+        assert_eq!(class(408), "retry");
+        assert_eq!(class(500), "retry");
+        assert_eq!(class(502), "retry");
+        assert_eq!(class(599), "retry");
+        assert_eq!(class(401), "auth");
+        assert_eq!(class(403), "auth");
+        assert_eq!(class(400), "bad");
+        assert_eq!(class(404), "bad");
+        assert_eq!(class(422), "bad");
+    }
+
+    #[test]
+    fn retry_delays_are_bounded_jittered_and_honor_retry_after() {
+        let policy = RetryPolicy::default();
+        assert_eq!(
+            policy.delay_for(0, Some(Duration::from_secs(2))),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            policy.delay_for(0, Some(Duration::from_secs(3600))),
+            policy.max_retry_after,
+            "a hostile Retry-After is capped"
+        );
+        for retry in 0..40 {
+            let window = policy
+                .base_delay
+                .checked_mul(1u32 << retry.min(16))
+                .unwrap_or(policy.max_delay)
+                .min(policy.max_delay);
+            let delay = policy.delay_for(retry, None);
+            assert!(
+                delay >= window / 2,
+                "retry {retry}: {delay:?} < {:?}",
+                window / 2
+            );
+            assert!(delay <= window, "retry {retry}: {delay:?} > {window:?}");
+        }
+    }
+
+    #[test]
+    fn retry_after_header_is_parsed_in_seconds_only() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), None);
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("7"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(7)));
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("-1"));
+        assert_eq!(parse_retry_after(&headers), None);
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(parse_retry_after(&headers), None);
+    }
+
+    // ------------------------------------------------------------------
+    // CLI telemetry: delegate usage must be counted exactly once.
+    // ------------------------------------------------------------------
+
+    /// Replays queued responses; answers "done" once the queue is empty.
+    struct QueueBackend {
+        replies: std::sync::Mutex<std::collections::VecDeque<(ChatMessage, Option<Usage>)>>,
+    }
+
+    impl QueueBackend {
+        fn new(replies: Vec<(ChatMessage, Option<Usage>)>) -> Self {
+            Self {
+                replies: std::sync::Mutex::new(replies.into()),
+            }
+        }
+    }
+
+    impl ChatBackend for QueueBackend {
+        fn chat<'a>(
+            &'a self,
+            _messages: &'a [ChatMessage],
+            _tools_schema: &'a Value,
+            _session_id: Option<&'a str>,
+        ) -> ChatFuture<'a> {
+            let next = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or((assistant_reply("done", None), None));
+            Box::pin(async move { Ok(next) })
+        }
+    }
+
+    fn assistant_reply(text: &str, tool_call: Option<(&str, &str)>) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".to_string(),
+            content: tool_call.is_none().then(|| text.to_string()),
+            tool_calls: tool_call.map(|(name, args)| {
+                vec![ToolCall {
+                    id: "call-1".to_string(),
+                    call_type: "function".to_string(),
+                    function: FunctionCall {
+                        name: name.to_string(),
+                        arguments: args.to_string(),
+                    },
+                }]
+            }),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    fn usage(prompt: u64, completion: u64) -> Option<Usage> {
+        Some(Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            prompt_tokens_details: None,
+            cached_tokens: None,
+            cache_read_input_tokens: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn cli_turns_count_delegate_usage_exactly_once() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("mergen_cli_telemetry_{nanos}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        let schema = tools::tool_definitions();
+
+        // Turn 1 delegates once (the delegate spends 100/20 tokens); turn 2
+        // does not delegate at all.
+        let main = QueueBackend::new(vec![
+            (
+                assistant_reply("", Some(("delegate", r#"{"task":"look around"}"#))),
+                usage(10, 2),
+            ),
+            (assistant_reply("turn one done", None), usage(10, 2)),
+            (assistant_reply("turn two done", None), usage(10, 2)),
+        ]);
+        let delegate_backend: Arc<dyn ChatBackend + Send + Sync> = Arc::new(QueueBackend::new(
+            vec![(assistant_reply("delegate report", None), usage(100, 20))],
+        ));
+
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let env = CliTurnEnv {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            workspace_root: &root,
+            home_dir: None,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            max_iterations: 5,
+            tools_schema: &schema,
+            delegate_backend: &delegate_backend,
+            session_id: "telemetry-test",
+        };
+        let mut messages = vec![system_chat_message("fixed prefix".to_string())];
+        let mut cwd = root.clone();
+        let mut telemetry = SessionTelemetry::default();
+        let mut observer = CliTurnObserver;
+
+        run_cli_turn(
+            &main,
+            &env,
+            &mut messages,
+            &mut cwd,
+            "first",
+            &mut telemetry,
+            &mut observer,
+        )
+        .await
+        .expect("turn 1");
+        assert_eq!(telemetry.delegate_turns, 1);
+        assert_eq!(telemetry.delegate_prompt_tokens, 100);
+
+        run_cli_turn(
+            &main,
+            &env,
+            &mut messages,
+            &mut cwd,
+            "second",
+            &mut telemetry,
+            &mut observer,
+        )
+        .await
+        .expect("turn 2");
+        assert_eq!(
+            telemetry.delegate_turns, 1,
+            "turn 2 must not re-add turn 1's delegate usage"
+        );
+        assert_eq!(telemetry.delegate_prompt_tokens, 100);
+        assert_eq!(telemetry.delegate_completion_tokens, 20);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

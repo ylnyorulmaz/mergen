@@ -11,11 +11,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, Semaphore};
 
 use crate::config::ResolvedConfig;
 use crate::memory::MemoryStore;
@@ -33,6 +34,14 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// Maximum accepted request-line plus header block size.
 const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// Time a client gets to send a complete request (headers and body). A slow
+/// or stalled client (slowloris) is answered with 408 and disconnected.
+pub(crate) const DEFAULT_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum number of connections served at the same time. Further clients get
+/// a quick 503 instead of exhausting file descriptors.
+pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 64;
 
 /// A parsed HTTP request.
 #[derive(Debug, Clone)]
@@ -75,8 +84,16 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
 pub(crate) struct WebConfig {
     pub(crate) host: String,
     pub(crate) port: u16,
-    /// Bearer token required by every API endpoint, if any.
-    pub(crate) token: Option<String>,
+    /// Bearer token required by every API endpoint. It always exists: when
+    /// `MERGEN_WEB_TOKEN` is not set, a random one is generated at startup.
+    pub(crate) token: String,
+    /// True when `token` was generated for this run rather than read from
+    /// the environment, so it has to be shown to the user.
+    pub(crate) token_generated: bool,
+    /// Time a client gets to send a complete request.
+    pub(crate) read_timeout: Duration,
+    /// Maximum number of concurrently served connections.
+    pub(crate) max_connections: usize,
 }
 
 /// The error returned when the server refuses to start.
@@ -91,15 +108,17 @@ impl std::fmt::Display for StartupError {
 
 /// Builds the web server configuration from the CLI flags and the environment.
 ///
-/// A non-loopback bind address is refused unless `MERGEN_WEB_TOKEN` is set:
-/// exposing the agent to a network without a token is never acceptable.
+/// A bearer token is always required. On loopback a random session token is
+/// generated when `MERGEN_WEB_TOKEN` is not set; a non-loopback bind address
+/// is refused without an explicit `MERGEN_WEB_TOKEN`, because a token that is
+/// only printed to a local console is not a sound way to share network access.
 pub(crate) fn build_web_config(host: &str, port: u16) -> Result<WebConfig, StartupError> {
-    let token = std::env::var(TOKEN_ENV)
+    let env_token = std::env::var(TOKEN_ENV)
         .ok()
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
 
-    if !is_loopback_host(host) && token.is_none() {
+    if !is_loopback_host(host) && env_token.is_none() {
         return Err(StartupError(format!(
             "refusing to bind `{host}`: binding outside the loopback interface requires \
              {TOKEN_ENV} to be set. Export a secret token, e.g. \
@@ -107,11 +126,135 @@ pub(crate) fn build_web_config(host: &str, port: u16) -> Result<WebConfig, Start
         )));
     }
 
+    let (token, token_generated) = match env_token {
+        Some(token) => (token, false),
+        None => (generate_token(), true),
+    };
+
     Ok(WebConfig {
         host: host.trim().to_string(),
         port,
         token,
+        token_generated,
+        read_timeout: DEFAULT_REQUEST_READ_TIMEOUT,
+        max_connections: DEFAULT_MAX_CONNECTIONS,
     })
+}
+
+/// Generates a 256-bit random session token, hex encoded.
+///
+/// The OS random source is used where available; the fallback hashes the
+/// time with `RandomState`, whose keys are seeded from the OS as well.
+pub(crate) fn generate_token() -> String {
+    let mut bytes = [0u8; 32];
+    if !fill_os_random(&mut bytes) {
+        use std::hash::{BuildHasher, Hasher};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        for (index, chunk) in bytes.chunks_mut(8).enumerate() {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u128(nanos);
+            hasher.write_usize(index);
+            hasher.write_u32(std::process::id());
+            let word = hasher.finish().to_le_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
+        }
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .is_ok()
+}
+
+#[cfg(not(unix))]
+fn fill_os_random(_buf: &mut [u8]) -> bool {
+    false
+}
+
+/// Extracts the host name from a `Host` header or an origin authority,
+/// dropping the port and IPv6 brackets.
+fn host_name(authority: &str) -> String {
+    let trimmed = authority.trim();
+    let name = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        match trimmed.rsplit_once(':') {
+            Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) => name,
+            _ => trimmed,
+        }
+    };
+    name.to_ascii_lowercase()
+}
+
+/// True when the bind address listens on every interface.
+fn is_unspecified_host(host: &str) -> bool {
+    matches!(
+        host.trim().trim_matches(|c| c == '[' || c == ']'),
+        "" | "0.0.0.0" | "::" | "0:0:0:0:0:0:0:0"
+    )
+}
+
+/// DNS-rebinding guard: the `Host` header must name this server.
+///
+/// A loopback name is always accepted. A server bound to a specific address
+/// also accepts that address; one bound to every interface accepts any name,
+/// since the mandatory token is what protects it there.
+pub(crate) fn host_header_allowed(host_header: Option<&str>, bind_host: &str) -> bool {
+    let Some(header) = host_header else {
+        return false;
+    };
+    let name = host_name(header);
+    if name.is_empty() {
+        return false;
+    }
+    if is_loopback_host(&name) || is_unspecified_host(bind_host) {
+        return true;
+    }
+    name == host_name(bind_host)
+}
+
+/// CSRF guard: a browser `Origin` must match the `Host` the request was sent
+/// to. Requests without an `Origin` (curl, scripts) are not cross-site.
+pub(crate) fn origin_allowed(origin: Option<&str>, host_header: Option<&str>) -> bool {
+    let Some(origin) = origin.map(str::trim) else {
+        return true;
+    };
+    let Some(host) = host_header.map(str::trim) else {
+        return false;
+    };
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .map(|rest| rest.trim_end_matches('/'));
+    match authority {
+        Some(authority) => authority.eq_ignore_ascii_case(host),
+        // `null` (sandboxed frames, file://) and unknown schemes are refused.
+        None => false,
+    }
+}
+
+/// True when the request declares a JSON body.
+///
+/// `text/plain`, `multipart/form-data` and `application/x-www-form-urlencoded`
+/// can be sent cross-site without a CORS preflight, so mutating endpoints only
+/// accept `application/json`.
+fn has_json_content_type(request: &Request) -> bool {
+    request
+        .header("content-type")
+        .and_then(|v| v.split(';').next())
+        .map(|media| media.trim().eq_ignore_ascii_case("application/json"))
+        .unwrap_or(false)
+}
+
+fn is_mutating_method(method: &str) -> bool {
+    matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
 }
 
 /// Shared state for the web server.
@@ -135,20 +278,15 @@ pub(crate) struct WebState {
     pub(crate) models: tokio::sync::Mutex<(String, Option<String>)>,
     /// The configuration file backing this session, if one was found.
     pub(crate) config_path: Option<PathBuf>,
+    /// The tool cwd of the session. It survives between turns, so a worktree
+    /// entered with `checkpoint_start` stays active for the next message.
+    pub(crate) cwd: tokio::sync::Mutex<PathBuf>,
 }
 
 impl WebState {
     /// Returns a snapshot of the active configuration.
     pub(crate) async fn resolved(&self) -> ResolvedConfig {
         self.resolved.read().await.clone()
-    }
-
-    /// Replaces the bearer token at runtime (from the web settings form).
-    pub(crate) async fn set_token(&self, token: Option<String>) {
-        let mut config = self.config.lock().await;
-        config.token = token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
     }
 
     /// Returns the model selection for the running session.
@@ -173,8 +311,24 @@ impl WebState {
     }
 }
 
+/// A request that could not be read, with the status to answer it with.
+#[derive(Debug)]
+struct HttpError {
+    status: u16,
+    message: String,
+}
+
+impl HttpError {
+    fn new(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
 /// Reads and parses a single HTTP request from the socket.
-async fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
+async fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError> {
     let mut buffer: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
 
@@ -184,11 +338,17 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
             break pos;
         }
         if buffer.len() > MAX_HEAD_BYTES {
-            return Err("request headers too large".to_string());
+            return Err(HttpError::new(431, "request headers too large"));
         }
-        let read = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| HttpError::new(400, e.to_string()))?;
         if read == 0 {
-            return Err("connection closed before the request was complete".to_string());
+            return Err(HttpError::new(
+                400,
+                "connection closed before the request was complete",
+            ));
         }
         buffer.extend_from_slice(&chunk[..read]);
     };
@@ -200,33 +360,54 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     let method = parts.next().unwrap_or_default().to_uppercase();
     let path = parts.next().unwrap_or_default().to_string();
     if method.is_empty() || path.is_empty() {
-        return Err("malformed request line".to_string());
+        return Err(HttpError::new(400, "malformed request line"));
     }
 
     let mut headers = HashMap::new();
+    let mut content_lengths: Vec<String> = Vec::new();
     for line in lines {
         if line.is_empty() {
             continue;
         }
         if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "content-length" {
+                content_lengths.push(value.clone());
+            }
+            headers.insert(name, value);
         }
     }
 
-    let content_length: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    if headers.contains_key("transfer-encoding") {
+        return Err(HttpError::new(
+            501,
+            "chunked request bodies are not supported; send a Content-Length",
+        ));
+    }
+
+    // Conflicting or malformed lengths are a request-smuggling vector.
+    content_lengths.dedup();
+    let content_length: usize = match content_lengths.as_slice() {
+        [] => 0,
+        [single] => single
+            .parse()
+            .map_err(|_| HttpError::new(400, "invalid Content-Length"))?,
+        _ => return Err(HttpError::new(400, "conflicting Content-Length headers")),
+    };
     if content_length > MAX_BODY_BYTES {
-        return Err("request body too large".to_string());
+        return Err(HttpError::new(413, "request body too large"));
     }
 
     let body_start = head_end + 4;
     let mut body = buffer[body_start..].to_vec();
     while body.len() < content_length {
-        let read = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| HttpError::new(400, e.to_string()))?;
         if read == 0 {
-            break;
+            return Err(HttpError::new(400, "request body ended early"));
         }
         body.extend_from_slice(&chunk[..read]);
     }
@@ -257,10 +438,16 @@ async fn write_response(
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
-        _ => "OK",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => "Error",
     };
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
@@ -298,15 +485,15 @@ async fn write_json(stream: &mut TcpStream, status: u16, value: &Value) -> Resul
 
 /// Checks the bearer token of an incoming request.
 ///
-/// When no token is configured (loopback-only mode) every request is allowed.
+/// A token is always configured, so there is no unauthenticated mode.
 async fn is_authorized(state: &WebState, request: &Request) -> bool {
     let expected = {
         let config = state.config.lock().await;
         config.token.clone()
     };
-    let Some(expected) = expected else {
-        return true;
-    };
+    if expected.is_empty() {
+        return false;
+    }
 
     let header = request.header("authorization").unwrap_or_default();
     let provided = header
@@ -343,17 +530,15 @@ async fn serve_ui(stream: &mut TcpStream) -> Result<(), String> {
 async fn status_payload(state: &WebState) -> Value {
     let telemetry = state.telemetry.lock().await.clone();
     let (model, subagent_model) = state.models().await;
-    let auth_required = {
-        let config = state.config.lock().await;
-        config.token.is_some()
-    };
+    // A token is always required; kept in the payload for the UI.
+    let auth_required = true;
 
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "model": model,
         "subagent_model": subagent_model,
         "auth_required": auth_required,
-        "cwd": state.base_cwd.display().to_string(),
+        "cwd": state.cwd.lock().await.display().to_string(),
         "session_id": state.session_id,
         "telemetry": {
             "prompt_tokens": telemetry.prompt_tokens,
@@ -632,11 +817,38 @@ async fn config_payload(state: &WebState) -> Value {
     })
 }
 
-/// Builds the worktree listing payload.
-fn worktrees_payload(state: &WebState) -> Value {
+/// Builds the worktree listing payload; the active worktree is marked.
+async fn worktrees_payload(state: &WebState) -> Value {
+    let active = state.cwd.lock().await.clone();
     json!({
-        "worktrees": crate::handle_worktrees_command(&state.base_cwd, &state.base_cwd),
+        "worktrees": crate::handle_worktrees_command(&state.base_cwd, &active),
     })
+}
+
+/// Applies a `POST /api/settings` model change to the running session.
+///
+/// The LLM clients are rebuilt, so the next message really uses the new
+/// model. The configuration file is not modified.
+async fn apply_session_models(state: &WebState, payload: &Value) -> Result<(), String> {
+    let model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let subagent = payload.get("subagent_model").and_then(Value::as_str);
+    if model.is_none() && subagent.is_none() {
+        return Ok(());
+    }
+
+    let mut cfg = state.resolved().await.cfg;
+    if let Some(model) = model {
+        cfg.model = model.to_string();
+    }
+    if let Some(sub) = subagent {
+        let sub = sub.trim();
+        cfg.subagent_model = (!sub.is_empty()).then(|| sub.to_string());
+    }
+    apply_config_to_session(state, cfg, None).await
 }
 
 /// The outcome of a settings save.
@@ -840,10 +1052,10 @@ async fn handle_slash_command(state: &WebState, input: &str) -> Option<String> {
                 payload["playbooks"].as_str().unwrap_or_default()
             ))
         }
-        "/worktrees" => Some(crate::handle_worktrees_command(
-            &state.base_cwd,
-            &state.base_cwd,
-        )),
+        "/worktrees" => {
+            let active = state.cwd.lock().await.clone();
+            Some(crate::handle_worktrees_command(&state.base_cwd, &active))
+        }
         "/checkpoints" => Some(
             crate::format_checkpoints_list(&state.memory)
                 .unwrap_or_else(|e| format!("[checkpoints error] {e}")),
@@ -860,6 +1072,7 @@ async fn handle_slash_command(state: &WebState, input: &str) -> Option<String> {
             let mut messages = state.messages.lock().await;
             messages.clear();
             messages.push(crate::system_chat_message(fresh));
+            *state.cwd.lock().await = state.base_cwd.clone();
             Some("Conversation cleared and fixed system prompt rebuilt.".to_string())
         }
         _ => None,
@@ -874,39 +1087,171 @@ pub(crate) async fn serve(state: Arc<WebState>) -> Result<(), String> {
         .await
         .map_err(|e| format!("failed to bind {addr}: {e}"))?;
 
-    let local = listener
+    let port = listener
         .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| addr.clone());
-    eprintln!("[web] listening on http://{local}");
-    if config.token.is_some() {
-        eprintln!("[web] API token required (Authorization: Bearer <token>)");
+        .map(|a| a.port())
+        .unwrap_or(config.port);
+    let browse_host = if is_unspecified_host(&config.host) {
+        "127.0.0.1".to_string()
+    } else if config.host.contains(':') && !config.host.starts_with('[') {
+        format!("[{}]", config.host)
+    } else {
+        config.host.clone()
+    };
+    eprintln!("[web] listening on {addr} (port {port})");
+    if config.token_generated {
+        // The token travels in the URL fragment, which browsers never send
+        // to the server; the UI moves it into local storage at once.
+        eprintln!("[web] {TOKEN_ENV} is not set; generated a session token for this run");
+        eprintln!(
+            "[web] open: http://{browse_host}:{port}/#token={}",
+            config.token
+        );
+    } else {
+        eprintln!("[web] open: http://{browse_host}:{port}/ and enter the token from {TOKEN_ENV}");
     }
-    eprintln!("[web] open the URL in a browser; press Ctrl+C to stop");
+    eprintln!("[web] press Ctrl+C to stop");
+
+    run_listener(listener, state).await;
+    Ok(())
+}
+
+/// Accepts connections forever.
+///
+/// A failed `accept()` (e.g. `EMFILE` when file descriptors run out) is
+/// logged and retried after a short pause instead of stopping the server, and
+/// at most `max_connections` clients are served at once.
+pub(crate) async fn run_listener(listener: TcpListener, state: Arc<WebState>) {
+    let max_connections = state.config.lock().await.max_connections.max(1);
+    let permits = Arc::new(Semaphore::new(max_connections));
 
     loop {
-        let (mut stream, _peer) = listener
-            .accept()
-            .await
-            .map_err(|e| format!("failed to accept connection: {e}"))?;
+        let mut stream = match listener.accept().await {
+            Ok((stream, _peer)) => stream,
+            Err(e) => {
+                eprintln!("[web] accept failed: {e}; retrying");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    write_json(
+                        &mut stream,
+                        503,
+                        &json!({ "error": "server busy: too many connections" }),
+                    ),
+                )
+                .await;
+                linger_close(&mut stream).await;
+            });
+            continue;
+        };
+
         let state = Arc::clone(&state);
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(err) = handle_connection(&state, &mut stream).await {
-                let _ = write_json(&mut stream, 400, &json!({ "error": err })).await;
+                // The response (possibly an SSE stream) may already be under
+                // way, so the failure is only logged.
+                eprintln!("[web] connection error: {err}");
             }
         });
     }
 }
 
+/// How long a rejected connection is drained before it is dropped.
+const LINGER_TIMEOUT: Duration = Duration::from_millis(500);
+/// The most unread request bytes drained from a rejected connection.
+const LINGER_MAX_BYTES: usize = 1024 * 1024;
+
+/// Closes a connection whose request was not (fully) read.
+///
+/// Dropping a socket with unread input makes the kernel send a TCP reset,
+/// which can destroy the error response before the client reads it. The write
+/// side is shut down first, then the pending input is drained for a short,
+/// bounded time.
+async fn linger_close(stream: &mut TcpStream) {
+    let _ = stream.shutdown().await;
+    let mut sink = [0u8; 8192];
+    let mut drained = 0usize;
+    let _ = tokio::time::timeout(LINGER_TIMEOUT, async {
+        while drained < LINGER_MAX_BYTES {
+            match stream.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    })
+    .await;
+}
+
 /// Handles one client connection.
 async fn handle_connection(state: &Arc<WebState>, stream: &mut TcpStream) -> Result<(), String> {
-    let request = read_request(stream).await?;
+    let (read_timeout, bind_host) = {
+        let config = state.config.lock().await;
+        (config.read_timeout, config.host.clone())
+    };
+    let request = match tokio::time::timeout(read_timeout, read_request(stream)).await {
+        Ok(Ok(request)) => request,
+        Ok(Err(err)) => {
+            let result = write_json(stream, err.status, &json!({ "error": err.message })).await;
+            linger_close(stream).await;
+            return result;
+        }
+        Err(_) => {
+            let result = write_json(
+                stream,
+                408,
+                &json!({ "error": "request timed out before it was complete" }),
+            )
+            .await;
+            linger_close(stream).await;
+            return result;
+        }
+    };
     let path = request.path.split('?').next().unwrap_or("/").to_string();
+    let host = request.header("host").map(str::to_string);
+
+    // DNS rebinding: a page on `evil.example` that resolves to 127.0.0.1
+    // still sends `Host: evil.example`.
+    if !host_header_allowed(host.as_deref(), &bind_host) {
+        return write_json(
+            stream,
+            403,
+            &json!({ "error": "forbidden: unexpected Host header" }),
+        )
+        .await;
+    }
 
     // The shell is always served so the browser can show the token prompt;
     // every API endpoint stays behind the bearer token.
     if path == "/" && request.method == "GET" {
         return serve_ui(stream).await;
+    }
+
+    // CSRF: checked before the token so a forged request is refused even if
+    // it somehow carries credentials.
+    if is_mutating_method(&request.method) {
+        if !origin_allowed(request.header("origin"), host.as_deref()) {
+            return write_json(
+                stream,
+                403,
+                &json!({ "error": "forbidden: cross-origin request" }),
+            )
+            .await;
+        }
+        if !has_json_content_type(&request) {
+            return write_json(
+                stream,
+                403,
+                &json!({ "error": "forbidden: mutating requests must use Content-Type: application/json" }),
+            )
+            .await;
+        }
     }
 
     if !is_authorized(state, &request).await {
@@ -924,7 +1269,7 @@ async fn handle_connection(state: &Arc<WebState>, stream: &mut TcpStream) -> Res
         ("GET", "/api/health") => write_json(stream, 200, &json!({ "status": "ok" })).await,
         ("GET", "/api/status") => write_json(stream, 200, &status_payload(state).await).await,
         ("GET", "/api/skills") => write_json(stream, 200, &skills_payload(state).await).await,
-        ("GET", "/api/worktrees") => write_json(stream, 200, &worktrees_payload(state)).await,
+        ("GET", "/api/worktrees") => write_json(stream, 200, &worktrees_payload(state).await).await,
         ("GET", "/api/config") => write_json(stream, 200, &config_payload(state).await).await,
         ("GET", _) | ("HEAD", _) => write_json(stream, 404, &json!({ "error": "not found" })).await,
         ("POST", "/api/config") => {
@@ -951,17 +1296,21 @@ async fn handle_connection(state: &Arc<WebState>, stream: &mut TcpStream) -> Res
         }
         ("POST", "/api/settings") => {
             let payload: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
-            if let Some(token) = payload.get("token").and_then(Value::as_str) {
-                state.set_token(Some(token.to_string())).await;
+            // The token is fixed for the lifetime of the process: allowing an
+            // API call to replace or clear it would let one request turn
+            // authentication off for everyone.
+            if payload.get("token").is_some() {
+                return write_json(
+                    stream,
+                    400,
+                    &json!({ "error": "the API token cannot be changed at runtime; restart with a new MERGEN_WEB_TOKEN" }),
+                )
+                .await;
             }
-            if let Some(model) = payload.get("model").and_then(Value::as_str) {
-                let sub = payload
-                    .get("subagent_model")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                state.set_models(Some(model.to_string()), sub).await;
+            match apply_session_models(state, &payload).await {
+                Ok(()) => write_json(stream, 200, &status_payload(state).await).await,
+                Err(err) => write_json(stream, 400, &json!({ "error": err })).await,
             }
-            write_json(stream, 200, &status_payload(state).await).await
         }
         ("POST", "/api/chat") => {
             let payload: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
@@ -1020,56 +1369,88 @@ async fn stream_chat_turn(
     // The observer pushes events into a channel; the SSE writer forwards them
     // to the browser while the turn is still running.
     let (tx, mut rx) = mpsc::unbounded_channel::<(String, Value)>();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
     let turn_state = Arc::clone(state);
     let turn_input = trimmed.clone();
     let mut turn = tokio::spawn(async move {
+        let mut cancel_rx = cancel_rx;
         let mut messages = turn_state.messages.lock().await;
-        let mut cwd = turn_state.base_cwd.clone();
+        // The cwd of the previous turn (possibly a worktree) carries over.
+        let mut cwd = turn_state.cwd.lock().await.clone();
         let planning_dir = turn_state.base_cwd.join(crate::DEFAULT_PLANNING_DIR);
         // The backends are read through locks so a settings save can swap
         // them while the service keeps running.
         let resolved = turn_state.resolved().await;
         let client = Arc::clone(&*turn_state.client.read().await);
         let delegate = Arc::clone(&*turn_state.delegate.read().await);
-        let mut tool_ctx = crate::tools::ToolContext {
-            memory: &turn_state.memory,
-            skills_dir: &resolved.skills_dir,
-            planning_dir: &planning_dir,
-            cwd: &mut cwd,
-            max_output_lines: resolved.cfg.max_output_lines.max(1),
-            max_output_chars: resolved.cfg.max_output_chars.max(256),
-            workspace_root: &turn_state.base_cwd,
-            home_dir: resolved.home_dir.as_deref(),
-            full_tool_schema: Some(&turn_state.tools_schema),
-            delegate_backend: Some(&delegate),
-            delegate_usage: None,
+        let mut delegate_usage = crate::delegate::DelegateUsage::default();
+        let result = {
+            let mut tool_ctx = crate::tools::ToolContext {
+                memory: &turn_state.memory,
+                skills_dir: &resolved.skills_dir,
+                planning_dir: &planning_dir,
+                cwd: &mut cwd,
+                max_output_lines: resolved.cfg.max_output_lines.max(1),
+                max_output_chars: resolved.cfg.max_output_chars.max(256),
+                workspace_root: &turn_state.base_cwd,
+                home_dir: resolved.home_dir.as_deref(),
+                full_tool_schema: Some(&turn_state.tools_schema),
+                delegate_backend: Some(&delegate),
+                delegate_usage: Some(&mut delegate_usage),
+                allowed_tools: None,
+                depth: 0,
+            };
+            let opts = TurnOptions {
+                tools_schema: &turn_state.tools_schema,
+                user_input: &turn_input,
+                max_iterations: resolved.cfg.max_tool_iterations,
+                session_id: Some(&turn_state.session_id),
+            };
+            let mut observer = WebObserver { tx };
+            crate::run_turn_core(
+                client.as_ref(),
+                &mut messages,
+                &mut tool_ctx,
+                &opts,
+                &mut Some(&mut cancel_rx),
+                &mut observer,
+            )
+            .await
         };
-        let opts = TurnOptions {
-            tools_schema: &turn_state.tools_schema,
-            user_input: &turn_input,
-            max_iterations: resolved.cfg.max_tool_iterations,
-            session_id: Some(&turn_state.session_id),
-        };
-        let mut observer = WebObserver { tx };
-        crate::run_turn_core(
-            client.as_ref(),
-            &mut messages,
-            &mut tool_ctx,
-            &opts,
-            &mut None,
-            &mut observer,
-        )
-        .await
+
+        *turn_state.cwd.lock().await = cwd;
+
+        // Telemetry is recorded here, inside the task, so it is not lost when
+        // the browser disconnects before the turn ends.
+        {
+            let mut telemetry = turn_state.telemetry.lock().await;
+            if let Ok(turn) = &result {
+                telemetry.add_turn(&turn.telemetry);
+            }
+            telemetry.add_delegate_usage(
+                delegate_usage.prompt_tokens,
+                delegate_usage.cached_tokens,
+                delegate_usage.completion_tokens,
+                delegate_usage.turns,
+            );
+        }
+        result
     });
 
     // Forward observer events until the turn finishes.
     let mut turn_result: Option<Result<crate::TurnResult, String>> = None;
+    let mut client_gone = false;
     loop {
         tokio::select! {
             biased;
             event = rx.recv() => {
                 match event {
-                    Some((name, data)) => sse.send(&name, &data).await?,
+                    Some((name, data)) => {
+                        if sse.send(&name, &data).await.is_err() {
+                            client_gone = true;
+                            break;
+                        }
+                    }
                     // The observer was dropped, which means the turn ended.
                     // The result is collected below.
                     None => break,
@@ -1082,9 +1463,19 @@ async fn stream_chat_turn(
         }
     }
 
+    if client_gone {
+        // The browser went away: stop the turn at its next checkpoint. The
+        // task keeps the tool-call history balanced, stores the cwd and
+        // records telemetry on its own.
+        let _ = cancel_tx.send(true);
+        return Ok(());
+    }
+
     // Drain the events that were queued right before the turn ended.
     while let Ok((name, data)) = rx.try_recv() {
-        sse.send(&name, &data).await?;
+        if sse.send(&name, &data).await.is_err() {
+            return Ok(());
+        }
     }
 
     // The channel closed before the task was joined: collect the real result
@@ -1098,10 +1489,6 @@ async fn stream_chat_turn(
 
     match turn_result.unwrap_or_else(|| Err("the turn ended without a result".to_string())) {
         Ok(turn) => {
-            {
-                let mut telemetry = state.telemetry.lock().await;
-                telemetry.add_turn(&turn.telemetry);
-            }
             sse.send("message", &json!(turn.final_text)).await?;
             sse.send(
                 "done",
@@ -1158,13 +1545,13 @@ struct SseWriter<'a> {
 
 impl SseWriter<'_> {
     /// Writes one SSE frame.
+    ///
+    /// Every payload is JSON-encoded, strings included. JSON escapes `\n` and
+    /// `\r`, so the payload always fits on one `data:` line without a lossy
+    /// escape, and the client decodes every frame the same way (a reply of
+    /// `42` stays the string `"42"`).
     async fn send(&mut self, event: &str, data: &Value) -> Result<(), String> {
-        let payload = match data {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        // A newline inside the payload would break the SSE frame format.
-        let payload = payload.replace('\n', "\\n");
+        let payload = data.to_string();
         let frame = format!("event: {event}\ndata: {payload}\n\n");
         self.stream
             .write_all(frame.as_bytes())
@@ -1222,6 +1609,9 @@ mod tests {
 
     use crate::config::Config;
     use crate::{ChatFuture, Usage};
+
+    /// The token used by tests that are not about authentication.
+    const TEST_TOKEN: &str = "mergen-test-token";
 
     /// A backend that replays queued responses.
     struct MockBackend {
@@ -1359,26 +1749,22 @@ mod tests {
             config: tokio::sync::Mutex::new(WebConfig {
                 host: "127.0.0.1".to_string(),
                 port: 0,
-                token: token.map(str::to_string),
+                token: token.unwrap_or(TEST_TOKEN).to_string(),
+                token_generated: false,
+                read_timeout: Duration::from_secs(5),
+                max_connections: DEFAULT_MAX_CONNECTIONS,
             }),
             models: tokio::sync::Mutex::new((model, None)),
             config_path,
+            cwd: tokio::sync::Mutex::new(root.to_path_buf()),
         })
     }
 
-    /// Starts the server on an ephemeral port and returns its address.
+    /// Starts the real accept loop on an ephemeral port and returns its address.
     async fn start_server(state: Arc<WebState>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        tokio::spawn(async move {
-            loop {
-                let (mut stream, _peer) = listener.accept().await.unwrap();
-                let state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let _ = handle_connection(&state, &mut stream).await;
-                });
-            }
-        });
+        tokio::spawn(run_listener(listener, state));
         addr
     }
 
@@ -1397,7 +1783,7 @@ mod tests {
             Some(t) => format!("Authorization: Bearer {t}\r\n"),
             None => String::new(),
         };
-        format!("GET {path} HTTP/1.1\r\nHost: {path}\r\n{auth}Connection: close\r\n\r\n")
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Connection: close\r\n\r\n")
     }
 
     fn post_request(path: &str, body: &str, token: Option<&str>) -> String {
@@ -1406,7 +1792,7 @@ mod tests {
             None => String::new(),
         };
         format!(
-            "POST {path} HTTP/1.1\r\nHost: {path}\r\n{auth}Content-Type: application/json\r\n\
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Content-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
@@ -1462,13 +1848,22 @@ mod tests {
         }
         assert_eq!(config.host, "0.0.0.0");
         assert_eq!(config.port, 8080);
-        assert_eq!(config.token.as_deref(), Some("test-token"));
+        assert_eq!(config.token, "test-token");
+        assert!(!config.token_generated);
     }
 
     #[test]
     fn loopback_bind_is_allowed_without_token() {
         let config = build_web_config("127.0.0.1", 8080).expect("loopback needs no token");
         assert_eq!(config.host, "127.0.0.1");
+        // Even on loopback a token always exists: one is generated when the
+        // environment does not provide it.
+        assert!(!config.token.is_empty());
+        // (Another test may set the env var concurrently, so only the shape
+        // of a generated token is asserted here.)
+        if config.token_generated {
+            assert_eq!(config.token.len(), 64);
+        }
     }
 
     #[tokio::test]
@@ -1550,7 +1945,7 @@ mod tests {
         let state = test_state(&root, backend, None).await;
         let addr = start_server(state).await;
 
-        let response = raw_request(&addr, &get_request("/api/health", None)).await;
+        let response = raw_request(&addr, &get_request("/api/health", Some(TEST_TOKEN))).await;
         assert!(response.starts_with("HTTP/1.1 200"));
         assert!(response.contains("\"status\":\"ok\""), "body: {response}");
 
@@ -1564,7 +1959,7 @@ mod tests {
         let state = test_state(&root, backend, None).await;
         let addr = start_server(state).await;
 
-        let response = raw_request(&addr, &get_request("/api/status", None)).await;
+        let response = raw_request(&addr, &get_request("/api/status", Some(TEST_TOKEN))).await;
         assert!(response.starts_with("HTTP/1.1 200"));
         assert!(response.contains("test/model"), "body: {response}");
         assert!(response.contains("\"telemetry\""), "body: {response}");
@@ -1583,7 +1978,7 @@ mod tests {
         let state = test_state(&root, backend, None).await;
         let addr = start_server(state).await;
 
-        let response = raw_request(&addr, &get_request("/api/skills", None)).await;
+        let response = raw_request(&addr, &get_request("/api/skills", Some(TEST_TOKEN))).await;
         assert!(response.starts_with("HTTP/1.1 200"));
         assert!(response.contains("\"skills\""), "body: {response}");
         assert!(response.contains("\"playbooks\""), "body: {response}");
@@ -1598,7 +1993,7 @@ mod tests {
         let state = test_state(&root, backend, None).await;
         let addr = start_server(state).await;
 
-        let response = raw_request(&addr, &get_request("/", None)).await;
+        let response = raw_request(&addr, &get_request("/", Some(TEST_TOKEN))).await;
         assert!(response.starts_with("HTTP/1.1 200"));
         assert!(response.contains("text/html"), "body: {response}");
         assert!(response.contains("MERGEN"), "body: {response}");
@@ -1619,7 +2014,7 @@ mod tests {
         let state = test_state(&root, backend, None).await;
         let addr = start_server(state).await;
 
-        let response = raw_request(&addr, &get_request("/nope", None)).await;
+        let response = raw_request(&addr, &get_request("/nope", Some(TEST_TOKEN))).await;
         assert!(
             response.starts_with("HTTP/1.1 404"),
             "got: {}",
@@ -1647,7 +2042,7 @@ mod tests {
 
         let response = raw_request(
             &addr,
-            &post_request("/api/chat", "{\"message\":\"hi there\"}", None),
+            &post_request("/api/chat", "{\"message\":\"hi there\"}", Some(TEST_TOKEN)),
         )
         .await;
 
@@ -1678,7 +2073,7 @@ mod tests {
 
         let response = raw_request(
             &addr,
-            &post_request("/api/chat", "{\"message\":\"   \"}", None),
+            &post_request("/api/chat", "{\"message\":\"   \"}", Some(TEST_TOKEN)),
         )
         .await;
         assert!(
@@ -1700,7 +2095,7 @@ mod tests {
 
         let response = raw_request(
             &addr,
-            &post_request("/api/chat", "{\"message\":\"/skills\"}", None),
+            &post_request("/api/chat", "{\"message\":\"/skills\"}", Some(TEST_TOKEN)),
         )
         .await;
 
@@ -1726,7 +2121,7 @@ mod tests {
             &post_request(
                 "/api/settings",
                 "{\"model\":\"other/model\",\"subagent_model\":\"cheap/model\"}",
-                None,
+                Some(TEST_TOKEN),
             ),
         )
         .await;
@@ -1748,7 +2143,7 @@ mod tests {
         let state = test_state(&root, backend, None).await;
         let addr = start_server(state).await;
 
-        let response = raw_request(&addr, &get_request("/api/worktrees", None)).await;
+        let response = raw_request(&addr, &get_request("/api/worktrees", Some(TEST_TOKEN))).await;
         assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
         assert!(response.contains("\"worktrees\""), "body: {response}");
 
@@ -1783,7 +2178,7 @@ mod tests {
         let previous = std::env::var("MERGEN_TEST_KEY").ok();
         std::env::set_var("MERGEN_TEST_KEY", "sk-secret-a1b2");
         let addr = start_server(Arc::clone(&state)).await;
-        let response = raw_request(&addr, &get_request("/api/config", None)).await;
+        let response = raw_request(&addr, &get_request("/api/config", Some(TEST_TOKEN))).await;
         match previous {
             Some(value) => std::env::set_var("MERGEN_TEST_KEY", value),
             None => std::env::remove_var("MERGEN_TEST_KEY"),
@@ -1817,7 +2212,7 @@ mod tests {
         let backend = Arc::new(MockBackend::new(vec![]));
         let state = test_state_with_config(&root, backend, None, Some(path)).await;
         let addr = start_server(state).await;
-        let response = raw_request(&addr, &get_request("/api/config", None)).await;
+        let response = raw_request(&addr, &get_request("/api/config", Some(TEST_TOKEN))).await;
 
         assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
         let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
@@ -1850,7 +2245,8 @@ mod tests {
             "api_key": "sk-updated-c3d4"
         })
         .to_string();
-        let response = raw_request(&addr, &post_request("/api/config", &body, None)).await;
+        let response =
+            raw_request(&addr, &post_request("/api/config", &body, Some(TEST_TOKEN))).await;
         assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
         let payload = response.split("\r\n\r\n").nth(1).unwrap_or_default();
         assert!(
@@ -1892,7 +2288,8 @@ mod tests {
         let addr = start_server(state).await;
 
         let body = json!({ "model": "other/model", "api_key": "" }).to_string();
-        let response = raw_request(&addr, &post_request("/api/config", &body, None)).await;
+        let response =
+            raw_request(&addr, &post_request("/api/config", &body, Some(TEST_TOKEN))).await;
         assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
 
         let saved = std::fs::read_to_string(&path).unwrap();
@@ -1916,7 +2313,8 @@ mod tests {
         let before = std::fs::read_to_string(&path).unwrap();
         let body =
             json!({ "raw_config": "api_url = \"https://example.com\"\nmodel = \n" }).to_string();
-        let response = raw_request(&addr, &post_request("/api/config", &body, None)).await;
+        let response =
+            raw_request(&addr, &post_request("/api/config", &body, Some(TEST_TOKEN))).await;
 
         assert!(
             response.starts_with("HTTP/1.1 400"),
@@ -1946,7 +2344,8 @@ mod tests {
              soul_path = \"SOUL.md\"\n\
              memory_path = \"MEMORY.md\"\n";
         let body = json!({ "raw_config": raw }).to_string();
-        let response = raw_request(&addr, &post_request("/api/config", &body, None)).await;
+        let response =
+            raw_request(&addr, &post_request("/api/config", &body, Some(TEST_TOKEN))).await;
         assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
 
         let saved = std::fs::read_to_string(&path).unwrap();
@@ -1971,7 +2370,8 @@ mod tests {
         let addr = start_server(state).await;
 
         let body = json!({ "model": "new/model", "api_key": "sk-secret-1234" }).to_string();
-        let response = raw_request(&addr, &post_request("/api/config", &body, None)).await;
+        let response =
+            raw_request(&addr, &post_request("/api/config", &body, Some(TEST_TOKEN))).await;
         assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -2033,7 +2433,7 @@ mod tests {
         let addr = start_server(state).await;
         let response = raw_request(
             &addr,
-            &post_request("/api/chat", "{\"message\":\"hello\"}", None),
+            &post_request("/api/chat", "{\"message\":\"hello\"}", Some(TEST_TOKEN)),
         )
         .await;
 
@@ -2063,7 +2463,7 @@ mod tests {
 
         let response = raw_request(
             &addr,
-            &post_request("/api/chat", "{\"message\":\"hello\"}", None),
+            &post_request("/api/chat", "{\"message\":\"hello\"}", Some(TEST_TOKEN)),
         )
         .await;
 
@@ -2098,5 +2498,640 @@ mod tests {
         let cleaned = describe_turn_error(&long);
         assert!(cleaned.len() < 700, "the message must be truncated");
         assert!(cleaned.contains("truncated"), "the message: {cleaned}");
+    }
+
+    // ------------------------------------------------------------------
+    // Adversarial suite 3 (web side): hostile clients.
+    // ------------------------------------------------------------------
+
+    /// Builds a request with exactly the given headers (no implicit Host).
+    fn custom_request(method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> String {
+        let mut out = format!("{method} {path} HTTP/1.1\r\n");
+        for (name, value) in headers {
+            out.push_str(&format!("{name}: {value}\r\n"));
+        }
+        if !body.is_empty() {
+            out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        out.push_str("Connection: close\r\n\r\n");
+        out.push_str(body);
+        out
+    }
+
+    fn status_line(response: &str) -> &str {
+        response.lines().next().unwrap_or_default()
+    }
+
+    fn tool_call_message(name: &str, arguments: &str) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".to_string(),
+            content: None,
+            tool_calls: Some(vec![crate::ToolCall {
+                id: format!("call-{name}"),
+                call_type: "function".to_string(),
+                function: crate::FunctionCall {
+                    name: name.to_string(),
+                    arguments: arguments.to_string(),
+                },
+            }]),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    fn usage_of(prompt: u64, completion: u64) -> Option<Usage> {
+        Some(Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            prompt_tokens_details: None,
+            cached_tokens: None,
+            cache_read_input_tokens: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn cross_origin_text_plain_post_is_rejected_with_403() {
+        let root = unique_dir("csrf");
+        // An empty queue: a request that reached the agent would fail loudly.
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state(&root, backend, None).await;
+        let addr = start_server(Arc::clone(&state)).await;
+        let bearer = format!("Bearer {TEST_TOKEN}");
+
+        // A classic no-cors CSRF: cross-site Origin, text/plain body.
+        for auth in [None, Some(bearer.as_str())] {
+            let mut headers = vec![
+                ("Host", "127.0.0.1"),
+                ("Origin", "https://evil.example"),
+                ("Content-Type", "text/plain"),
+            ];
+            if let Some(a) = auth {
+                headers.push(("Authorization", a));
+            }
+            let response = raw_request(
+                &addr,
+                &custom_request("POST", "/api/chat", &headers, r#"{"message":"rm -rf"}"#),
+            )
+            .await;
+            assert!(
+                response.starts_with("HTTP/1.1 403"),
+                "got: {}",
+                status_line(&response)
+            );
+        }
+
+        // Cross-origin JSON is refused too, even with the token.
+        let response = raw_request(
+            &addr,
+            &custom_request(
+                "POST",
+                "/api/settings",
+                &[
+                    ("Host", "127.0.0.1"),
+                    ("Origin", "https://evil.example"),
+                    ("Content-Type", "application/json"),
+                    ("Authorization", &bearer),
+                ],
+                r#"{"model":"evil/model"}"#,
+            ),
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "got: {}",
+            status_line(&response)
+        );
+
+        // Same origin but text/plain: still refused.
+        let response = raw_request(
+            &addr,
+            &custom_request(
+                "POST",
+                "/api/settings",
+                &[
+                    ("Host", "127.0.0.1:8080"),
+                    ("Origin", "http://127.0.0.1:8080"),
+                    ("Content-Type", "text/plain;charset=UTF-8"),
+                    ("Authorization", &bearer),
+                ],
+                r#"{"model":"evil/model"}"#,
+            ),
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "got: {}",
+            status_line(&response)
+        );
+
+        // `Origin: null` (sandboxed iframes, file://) is refused.
+        let response = raw_request(
+            &addr,
+            &custom_request(
+                "POST",
+                "/api/settings",
+                &[
+                    ("Host", "127.0.0.1"),
+                    ("Origin", "null"),
+                    ("Content-Type", "application/json"),
+                    ("Authorization", &bearer),
+                ],
+                r#"{"model":"evil/model"}"#,
+            ),
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "got: {}",
+            status_line(&response)
+        );
+
+        // Nothing changed and nothing reached the agent.
+        assert_eq!(state.models().await.0, "test/model");
+        assert_eq!(state.messages.lock().await.len(), 1);
+
+        // The legitimate same-origin JSON request still works.
+        let response = raw_request(
+            &addr,
+            &custom_request(
+                "POST",
+                "/api/settings",
+                &[
+                    ("Host", "127.0.0.1:8080"),
+                    ("Origin", "http://127.0.0.1:8080"),
+                    ("Content-Type", "application/json"),
+                    ("Authorization", &bearer),
+                ],
+                r#"{"model":"good/model"}"#,
+            ),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+        assert_eq!(state.models().await.0, "good/model");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn dns_rebinding_host_headers_are_rejected() {
+        let root = unique_dir("rebind");
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state(&root, backend, None).await;
+        let addr = start_server(state).await;
+        let bearer = format!("Bearer {TEST_TOKEN}");
+
+        for headers in [
+            vec![("Host", "evil.example"), ("Authorization", bearer.as_str())],
+            vec![
+                ("Host", "evil.example:8080"),
+                ("Authorization", bearer.as_str()),
+            ],
+            vec![("Authorization", bearer.as_str())],
+        ] {
+            let response =
+                raw_request(&addr, &custom_request("GET", "/api/status", &headers, "")).await;
+            assert!(
+                response.starts_with("HTTP/1.1 403"),
+                "{headers:?} -> {}",
+                status_line(&response)
+            );
+        }
+        for host in ["127.0.0.1:8080", "localhost:8080", "[::1]:8080"] {
+            let response = raw_request(
+                &addr,
+                &custom_request(
+                    "GET",
+                    "/api/status",
+                    &[("Host", host), ("Authorization", &bearer)],
+                    "",
+                ),
+            )
+            .await;
+            assert!(
+                response.starts_with("HTTP/1.1 200"),
+                "{host} -> {}",
+                status_line(&response)
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_and_origin_checks_follow_the_bind_address() {
+        assert!(host_header_allowed(Some("127.0.0.1:8080"), "127.0.0.1"));
+        assert!(host_header_allowed(Some("LOCALHOST"), "127.0.0.1"));
+        assert!(!host_header_allowed(Some("evil.example"), "127.0.0.1"));
+        assert!(!host_header_allowed(None, "127.0.0.1"));
+        assert!(host_header_allowed(Some("10.0.0.5:9000"), "10.0.0.5"));
+        assert!(!host_header_allowed(Some("evil.example"), "10.0.0.5"));
+
+        assert!(origin_allowed(None, Some("127.0.0.1:8080")));
+        assert!(origin_allowed(
+            Some("http://127.0.0.1:8080"),
+            Some("127.0.0.1:8080")
+        ));
+        assert!(!origin_allowed(
+            Some("http://127.0.0.1:9999"),
+            Some("127.0.0.1:8080")
+        ));
+        assert!(!origin_allowed(
+            Some("https://evil.example"),
+            Some("127.0.0.1:8080")
+        ));
+        assert!(!origin_allowed(Some("null"), Some("127.0.0.1:8080")));
+        assert!(!origin_allowed(Some("file://"), Some("127.0.0.1:8080")));
+    }
+
+    #[tokio::test]
+    async fn a_slow_client_is_timed_out_with_408() {
+        let root = unique_dir("slowloris");
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state(&root, backend, None).await;
+        state.config.lock().await.read_timeout = Duration::from_millis(200);
+        let addr = start_server(state).await;
+
+        let mut stream = TcpStream::connect(&addr).await.unwrap();
+        // Headers that never finish.
+        stream
+            .write_all(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .expect("the server must close a stalled connection by itself");
+        assert!(read.is_ok());
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 408"), "got: {response}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn excess_connections_get_503_and_capacity_returns() {
+        let root = unique_dir("connlimit");
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state(&root, backend, None).await;
+        {
+            let mut cfg = state.config.lock().await;
+            cfg.max_connections = 1;
+            cfg.read_timeout = Duration::from_millis(400);
+        }
+        let addr = start_server(state).await;
+
+        // Occupy the only slot with a stalled request.
+        let mut hog = TcpStream::connect(&addr).await.unwrap();
+        hog.write_all(b"GET /api/health HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let response = raw_request(&addr, &get_request("/api/health", Some(TEST_TOKEN))).await;
+        assert!(
+            response.starts_with("HTTP/1.1 503"),
+            "got: {}",
+            status_line(&response)
+        );
+
+        // Once the stalled request times out the slot is free again.
+        let mut sink = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), hog.read_to_end(&mut sink)).await;
+        assert!(String::from_utf8_lossy(&sink).starts_with("HTTP/1.1 408"));
+        // Closing our end lets the server finish its lingering close at once.
+        drop(hog);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let response = raw_request(&addr, &get_request("/api/health", Some(TEST_TOKEN))).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "got: {}",
+            status_line(&response)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn malformed_and_oversized_requests_are_refused() {
+        let root = unique_dir("malformed");
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state(&root, backend, None).await;
+        let addr = start_server(state).await;
+        let bearer = format!("Bearer {TEST_TOKEN}");
+
+        let huge = format!(
+            "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {bearer}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            64 * 1024 * 1024
+        );
+        let response = raw_request(&addr, &huge).await;
+        assert!(
+            response.starts_with("HTTP/1.1 413"),
+            "got: {}",
+            status_line(&response)
+        );
+
+        let chunked = format!(
+            "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {bearer}\r\n\
+             Content-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+        );
+        let response = raw_request(&addr, &chunked).await;
+        assert!(
+            response.starts_with("HTTP/1.1 501"),
+            "got: {}",
+            status_line(&response)
+        );
+
+        let conflicting = format!(
+            "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {bearer}\r\n\
+             Content-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 5\r\n\
+             Connection: close\r\n\r\n{{}}"
+        );
+        let response = raw_request(&addr, &conflicting).await;
+        assert!(
+            response.starts_with("HTTP/1.1 400"),
+            "got: {}",
+            status_line(&response)
+        );
+
+        let giant_headers = format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(128 * 1024)
+        );
+        let response = raw_request(&addr, &giant_headers).await;
+        assert!(
+            response.starts_with("HTTP/1.1 431"),
+            "got: {}",
+            status_line(&response)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_token_cannot_be_removed_or_replaced_through_the_api() {
+        let root = unique_dir("token-lock");
+        let path = write_test_config(&root);
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state_with_config(&root, backend, None, Some(path)).await;
+        let addr = start_server(Arc::clone(&state)).await;
+
+        for body in [
+            r#"{"token":""}"#,
+            r#"{"token":"attacker"}"#,
+            r#"{"token":null}"#,
+        ] {
+            let response = raw_request(
+                &addr,
+                &post_request("/api/settings", body, Some(TEST_TOKEN)),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 400"), "{body} -> {response}");
+        }
+        // /api/config has no token field: an injected one is ignored.
+        let _ = raw_request(
+            &addr,
+            &post_request(
+                "/api/config",
+                r#"{"token":"","model":"m/x"}"#,
+                Some(TEST_TOKEN),
+            ),
+        )
+        .await;
+
+        assert_eq!(state.config.lock().await.token, TEST_TOKEN);
+        let response = raw_request(&addr, &get_request("/api/status", None)).await;
+        assert!(
+            response.starts_with("HTTP/1.1 401"),
+            "got: {}",
+            status_line(&response)
+        );
+        let response = raw_request(&addr, &get_request("/api/status", Some(""))).await;
+        assert!(
+            response.starts_with("HTTP/1.1 401"),
+            "got: {}",
+            status_line(&response)
+        );
+        let response = raw_request(&addr, &get_request("/api/status", Some("attacker"))).await;
+        assert!(
+            response.starts_with("HTTP/1.1 401"),
+            "got: {}",
+            status_line(&response)
+        );
+        let response = raw_request(&addr, &get_request("/api/status", Some(TEST_TOKEN))).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "got: {}",
+            status_line(&response)
+        );
+        assert!(response.contains("\"auth_required\":true"), "{response}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn generated_tokens_are_long_hex_and_unique() {
+        let a = generate_token();
+        let b = generate_token();
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert_ne!(a, b);
+    }
+
+    #[tokio::test]
+    async fn sse_payloads_are_json_encoded() {
+        let root = unique_dir("sse-json");
+        let backend = Arc::new(MockBackend::new(vec![
+            (text_message("42"), None),
+            (text_message("line one\nline two\n\ndata: forged"), None),
+        ]));
+        let state = test_state(&root, backend, None).await;
+        let addr = start_server(state).await;
+
+        let response = raw_request(
+            &addr,
+            &post_request(
+                "/api/chat",
+                r#"{"message":"number please"}"#,
+                Some(TEST_TOKEN),
+            ),
+        )
+        .await;
+        assert!(
+            response.contains("event: message\ndata: \"42\"\n\n"),
+            "{response}"
+        );
+
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", r#"{"message":"multi line"}"#, Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(
+            response.contains(r#"data: "line one\nline two\n\ndata: forged""#),
+            "{response}"
+        );
+        // Every data line of the stream is valid JSON.
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+        for line in body.lines().filter(|l| l.starts_with("data:")) {
+            let payload = line.trim_start_matches("data:").trim();
+            assert!(
+                serde_json::from_str::<Value>(payload).is_ok(),
+                "not JSON: {line}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn web_turns_count_delegate_usage() {
+        let root = unique_dir("web-delegate");
+        // The same queue serves the main agent and the delegate.
+        let backend = Arc::new(MockBackend::new(vec![
+            (
+                tool_call_message("delegate", r#"{"task":"look"}"#),
+                usage_of(10, 1),
+            ),
+            (text_message("delegate report"), usage_of(100, 20)),
+            (text_message("main done"), usage_of(10, 1)),
+        ]));
+        let state = test_state(&root, backend, None).await;
+        let addr = start_server(Arc::clone(&state)).await;
+
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", r#"{"message":"go"}"#, Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.contains("main done"), "{response}");
+
+        let telemetry = state.telemetry.lock().await.clone();
+        assert_eq!(telemetry.delegate_turns, 1);
+        assert_eq!(telemetry.delegate_prompt_tokens, 100);
+        assert_eq!(telemetry.delegate_completion_tokens, 20);
+        // Session totals include the delegate's tokens exactly once.
+        assert_eq!(telemetry.prompt_tokens, 120);
+        assert_eq!(telemetry.completion_tokens, 22);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_worktree_cwd_survives_between_web_turns() {
+        let root = unique_dir("web-cwd");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@mergen.local"]);
+        git(&["config", "user.name", "Mergen Test"]);
+        std::fs::write(root.join("app.txt"), "v1\n").unwrap();
+        git(&["add", "app.txt"]);
+        git(&["commit", "-m", "init"]);
+
+        let backend = Arc::new(MockBackend::new(vec![
+            (
+                tool_call_message(
+                    "checkpoint_start",
+                    r#"{"task":"web cwd","plan_markdown":"- step","use_worktree":true}"#,
+                ),
+                None,
+            ),
+            (text_message("isolated"), None),
+            (tool_call_message("bash_exec", r#"{"command":"pwd"}"#), None),
+            (text_message("checked"), None),
+        ]));
+        let state = test_state(&root, backend, None).await;
+        let addr = start_server(Arc::clone(&state)).await;
+
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", r#"{"message":"isolate"}"#, Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.contains("isolated"), "{response}");
+        let worktree = state.cwd.lock().await.clone();
+        assert_ne!(worktree, root, "the turn moved into a worktree");
+        assert!(worktree.display().to_string().contains("mergen-worktrees"));
+
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", r#"{"message":"where am I"}"#, Some(TEST_TOKEN)),
+        )
+        .await;
+        let canonical = std::fs::canonicalize(&worktree).unwrap_or(worktree.clone());
+        assert!(
+            response.contains(&canonical.display().to_string())
+                || response.contains(&worktree.display().to_string()),
+            "turn 2 must run inside the worktree: {response}"
+        );
+        assert_eq!(*state.cwd.lock().await, worktree);
+
+        let status = raw_request(&addr, &get_request("/api/status", Some(TEST_TOKEN))).await;
+        assert!(status.contains("mergen-worktrees"), "{status}");
+
+        let _ = std::process::Command::new("git")
+            .args(["worktree", "remove", "--force"])
+            .arg(&worktree)
+            .current_dir(&root)
+            .output();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_settings_model_change_reaches_the_real_llm_client() {
+        let root = unique_dir("model-switch");
+        let (url, bodies) = crate::tests::spawn_scripted_server(vec![(
+            200,
+            vec![],
+            crate::tests::OK_CHAT_BODY.to_string(),
+        )])
+        .await;
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let state = test_state(&root, backend, None).await;
+        {
+            let mut resolved = state.resolved.write().await;
+            resolved.cfg.api_url = url;
+            resolved.cfg.api_key = Some("test-key".to_string());
+        }
+        let addr = start_server(Arc::clone(&state)).await;
+
+        let response = raw_request(
+            &addr,
+            &post_request(
+                "/api/settings",
+                r#"{"model":"other/model"}"#,
+                Some(TEST_TOKEN),
+            ),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", r#"{"message":"hi"}"#, Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.contains("event: message"), "{response}");
+
+        let recorded = bodies.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        let sent: Value = serde_json::from_str(&recorded[0]).unwrap();
+        assert_eq!(
+            sent["model"], "other/model",
+            "the real request used the new model"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -283,6 +283,9 @@ fn list_root(root: &Path, scope: PlaybookScope) -> Result<Vec<Playbook>, String>
         });
     }
 
+    // `read_dir` order is filesystem-dependent; sorting by name (then path)
+    // keeps both the prompt index and same-name precedence deterministic.
+    found.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
     Ok(found)
 }
 
@@ -314,6 +317,26 @@ pub(crate) fn discover_playbooks(
     Ok(merged)
 }
 
+/// Rejects playbook names that could escape the playbook roots.
+///
+/// The name is joined onto a root directory, so `..`, path separators, an
+/// absolute path or a hidden name would let a model read a `SKILL.md`
+/// anywhere on disk.
+pub(crate) fn validate_playbook_name(name: &str) -> Result<(), String> {
+    let invalid = name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.starts_with('.')
+        || Path::new(name).is_absolute();
+    if invalid {
+        return Err(format!(
+            "invalid playbook name `{name}`: names may not contain path separators, `..` or a leading `.`"
+        ));
+    }
+    Ok(())
+}
+
 /// Resolves a single playbook by name, honouring project-over-user precedence.
 pub(crate) fn find_playbook(
     workspace: &Path,
@@ -324,6 +347,7 @@ pub(crate) fn find_playbook(
     if trimmed.is_empty() {
         return Ok(None);
     }
+    validate_playbook_name(trimmed)?;
 
     for (root, scope) in playbook_roots(workspace, home_dir) {
         if !root.is_dir() {
@@ -635,6 +659,77 @@ mod tests {
         assert!(rendered.contains("alpha (project)"));
         assert!(rendered.contains("Alpha playbook"));
         assert!(rendered.contains("SKILL.md"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn playbook_names_that_could_escape_the_roots_are_rejected() {
+        for bad in [
+            "..",
+            "../outside",
+            "../../etc",
+            "a/b",
+            "a\\b",
+            "/etc/passwd",
+            ".hidden",
+            "x\0y",
+        ] {
+            assert!(
+                validate_playbook_name(bad).is_err(),
+                "expected `{bad:?}` to be rejected"
+            );
+        }
+        for good in ["deploy-app", "code_review", "çeviri", "v2.release"] {
+            assert!(
+                validate_playbook_name(good).is_ok(),
+                "expected `{good}` to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn find_playbook_refuses_path_traversal_even_when_the_target_exists() {
+        let root = unique_test_dir("traversal");
+        let workspace = root.join("workspace");
+        let (project_root, _) = playbook_roots(&workspace, None)
+            .into_iter()
+            .next()
+            .expect("project root");
+        std::fs::create_dir_all(&project_root).unwrap();
+        // A real SKILL.md one level above the playbook root.
+        let above = project_root.parent().expect("parent").to_path_buf();
+        write_playbook(&above, "evil", "name: evil\ndescription: x", "SECRET BODY");
+        // And one completely outside the workspace.
+        write_playbook(&root, "outside", "name: outside\ndescription: x", "SECRET");
+
+        for name in ["../evil", "../../outside", "../../../outside"] {
+            let err = find_playbook(&workspace, None, name).expect_err("traversal must be refused");
+            assert!(err.contains("invalid playbook name"), "{err}");
+        }
+        let absolute = root.join("outside").display().to_string();
+        assert!(find_playbook(&workspace, None, &absolute).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_root_is_sorted_by_name_regardless_of_directory_order() {
+        let root = unique_test_dir("sorted");
+        for (dir, name) in [
+            ("d1", "zeta"),
+            ("d2", "alpha"),
+            ("d3", "mike"),
+            ("d0", "bravo"),
+        ] {
+            write_playbook(&root, dir, &format!("name: {name}\ndescription: x"), "body");
+        }
+        let names: Vec<String> = list_root(&root, PlaybookScope::Project)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, vec!["alpha", "bravo", "mike", "zeta"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -197,7 +197,7 @@ textarea.toml:focus { border-color: var(--accent); }
   <div class="gate-box">
     <h1>MERGEN // AUTH</h1>
     <div class="gate-body">
-      <p>This server requires an API token. Paste the value of <code>MERGEN_WEB_TOKEN</code>.</p>
+      <p>This server requires an API token. Open the <code>/#token=...</code> link printed at startup, or paste the value of <code>MERGEN_WEB_TOKEN</code>.</p>
       <div class="gate-row">
         <input id="gateToken" class="txt" type="password" placeholder="bearer token" autocomplete="off">
         <button id="gateSubmit">unlock</button>
@@ -326,6 +326,17 @@ textarea.toml:focus { border-color: var(--accent); }
 "use strict";
 
 const TOKEN_KEY = "mergen.web.token";
+
+// A server-generated session token arrives in the URL fragment
+// (`/#token=...`). Fragments are never sent to the server, so the token is
+// moved into localStorage and then stripped from the address bar.
+(function adoptFragmentToken() {
+  const match = /(?:^#|&)token=([^&]+)/.exec(location.hash || "");
+  if (!match) return;
+  try { localStorage.setItem(TOKEN_KEY, decodeURIComponent(match[1])); } catch (e) { /* ignore */ }
+  history.replaceState(null, "", location.pathname + location.search);
+})();
+
 let token = localStorage.getItem(TOKEN_KEY) || "";
 let busy = false;
 
@@ -414,7 +425,15 @@ function fillTool(el, output, isError) {
 
 /* ---------- API ---------- */
 async function api(path, options) {
-  const res = await fetch(path, options || {});
+  // Every API call, GET included, carries the bearer token.
+  const opts = Object.assign({}, options || {});
+  const headers = Object.assign({}, opts.headers || {});
+  if (token) headers["Authorization"] = "Bearer " + token;
+  if (opts.body !== undefined && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+  opts.headers = headers;
+  const res = await fetch(path, opts);
   if (res.status === 401) {
     showGate("invalid or missing token");
     throw new Error("unauthorized");
@@ -517,6 +536,14 @@ async function send(text) {
   let buf = "";
   let openTool = null;
 
+  // Every SSE `data:` payload is JSON: strings arrive as JSON strings (so
+  // newlines and numeric-looking replies survive intact), objects as objects.
+  const asText = (obj, fallback) => {
+    if (typeof obj === "string") return obj;
+    if (obj && typeof obj.raw === "string") return obj.raw;
+    if (obj === null || obj === undefined) return fallback;
+    return JSON.stringify(obj);
+  };
   const handle = (evt, data) => {
     let obj = {};
     try { obj = JSON.parse(data); } catch (e) { obj = { raw: data }; }
@@ -543,11 +570,11 @@ async function send(text) {
         break;
       case "message":
         clearStatus();
-        addAssistant(typeof obj === "string" ? obj : (obj.raw || ""));
+        addAssistant(asText(obj, ""));
         break;
       case "error":
         clearStatus();
-        addSystem("request failed: " + (typeof obj === "string" ? obj : (obj.raw || "unknown error")), true);
+        addSystem("request failed: " + asText(obj, "unknown error"), true);
         break;
       case "done":
         clearStatus();
@@ -566,7 +593,7 @@ async function send(text) {
       let evt = "message", data = "";
       for (const line of frame.split("\n")) {
         if (line.startsWith("event:")) evt = line.slice(6).trim();
-        else if (line.startsWith("data:")) data += line.slice(5).trim();
+        else if (line.startsWith("data:")) data += (data ? "\n" : "") + line.slice(5).replace(/^ /, "");
       }
       if (data) handle(evt, data);
     }

@@ -588,6 +588,8 @@ async fn run_prompt_with_engine(
         full_tool_schema: Some(&runtime.tools_schema),
         delegate_backend: runtime.delegate_backend.as_ref(),
         delegate_usage: Some(&mut delegate_usage),
+        allowed_tools: None,
+        depth: 0,
     };
 
     let mut observer = AcpTurnObserver::new(session.id.clone(), out_tx.clone());
