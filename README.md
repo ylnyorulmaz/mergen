@@ -71,6 +71,7 @@ mergen/
     ├── tools.rs             # CWD-scoped tool schemas & executors (bash/file/memory/skills/checkpoints) + safety guard + log digests
     ├── axi.rs               # AXI envelope (status line / body / next hint), TOON tables, log digests
     ├── gauge.rs             # FuelGauge telemetry line appended to tool results
+    ├── mcp.rs               # (--features mcp) stdio JSON-RPC MCP client: lazy spawn, env isolation, timeouts
     └── worktree.rs          # Optional Git worktree manager (sanitized mergen/* branches, summaries, safe cleanup)
 ```
 
@@ -163,6 +164,50 @@ A malformed `raw_config` is rejected with `400` and the file is left untouched. 
 cargo build --release                 # headless
 cargo build --release --features web  # with the embedded web UI
 ```
+
+## MCP Servers (v0.9, optional)
+
+Mergen can use tools from [Model Context Protocol](https://modelcontextprotocol.io) servers over stdio. Like the web UI, the client is opt-in at compile time and adds no crate (it uses the existing `tokio` and `serde_json`):
+
+```bash
+cargo build --release --features mcp        # headless + MCP
+cargo build --release --features web,mcp    # web UI + MCP
+```
+
+Declare servers in `mergen.toml`:
+
+```toml
+[mcp.servers.filesystem]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+env = { NODE_ENV = "production" }
+timeout_secs = 30
+```
+
+**Lazy discovery, zero idle cost.** Server tools are never put into the tool schema or the system prompt. With at least one server configured the model gets three fixed meta-tools, plus a single static line at the end of the system prompt (`Configured MCP servers (lazy): filesystem. Use mcp_list -> mcp_inspect -> mcp_call.`). With no server configured, neither the tools nor the line exist.
+
+| Tool | What it returns |
+|---|---|
+| `mcp_list(server?)` | `ok=true servers=1 tools=14` + a TOON table `tools[14]{server,name,description}:` with one-line descriptions, then `next: call mcp_inspect ...` |
+| `mcp_inspect(server, tool)` | the description and `inputSchema` of that one tool only |
+| `mcp_call(server, tool, arguments?)` | the `content` blocks (text verbatim, images/resources as one-line summaries) in the AXI envelope; long output is digested like `bash_exec`, with the full text in `.mergen/logs/mcp-<server>-<tool>-….log` |
+
+Because the system prompt only ever names the servers, the prefix stays byte-for-byte identical across turns and the prompt cache keeps hitting, however many tools the servers expose.
+
+**Process model and safety.**
+- **Lazy start.** A server is spawned in the workspace root on its first use, and `initialize` / `notifications/initialized` run then. Tool lists are cached until `/reset` or a `notifications/tools/list_changed`.
+- **Environment isolation.** The child starts from an empty environment and only gets `PATH`, `HOME`, `LANG`, `TMPDIR` and its own `env` table. LLM API keys and `MERGEN_WEB_TOKEN` never reach it.
+- **Timeouts and crashes.**
+  - `initialize`, `tools/list` and `tools/call` each run under `timeout_secs` (default 30).
+  - A timeout returns `err=mcp_timeout` and stops the server.
+  - A crash returns `err=mcp_process_exited` with the exit code and the tail of the server's stderr.
+  - Either way, the next call starts the server afresh, at most 3 times per session; after that, fix the config and `/reset`.
+  - Messages are capped at 16 MiB.
+- **Clean shutdown.** `/reset` (CLI, web, ACP) and the end of a session close the servers' stdin and kill whatever is still running.
+- **No MCP for sub-agents.** `delegate` sub-agents never see the meta-tools, and the dispatcher refuses them in any context without MCP access.
+- **Secrets in the settings panel.** Credential-like `env` values (`*TOKEN*`, `*KEY*`, `*SECRET*`, …) are masked in the web raw config editor, and saving the masked text keeps the stored values.
+
+The `[mcp]` table is parsed and preserved by every build, so saving settings from a binary without `--features mcp` never drops it. Such a binary prints one warning and ignores the servers.
 
 ## Git Worktree Isolation Workflow (v0.4)
 

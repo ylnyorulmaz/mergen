@@ -57,6 +57,9 @@ pub struct ToolContext<'a> {
     /// `edit_file` can refuse to patch a file that changed since. `None`
     /// disables the check.
     pub file_tracker: Option<&'a FileTracker>,
+    /// MCP servers reachable from this context. `None` (delegates, tests)
+    /// makes every MCP tool fail before anything is spawned.
+    pub mcp: Option<&'a crate::SessionMcp>,
 }
 
 /// Size and modification time of a file at the moment the agent saw it.
@@ -178,6 +181,84 @@ fn scrub_sensitive_env(cmd: &mut Command) {
 pub struct ToolExecution {
     pub output: String,
     pub is_error: bool,
+}
+
+/// The MCP meta-tools. They exist only with `--features mcp`, but the policy
+/// check refuses them by name in every build.
+pub(crate) const MCP_TOOL_NAMES: &[&str] = &["mcp_list", "mcp_inspect", "mcp_call"];
+
+/// The tool schema of a session: the built-in tools plus, with `--features
+/// mcp` and at least one configured server, the three MCP meta-tools. With
+/// no server the schema is exactly [`tool_definitions`], so MCP costs no
+/// tokens at all.
+#[cfg(feature = "mcp")]
+pub fn session_tool_definitions(mcp_servers: &[String]) -> Value {
+    let mut tools = tool_definitions();
+    if !mcp_servers.is_empty() {
+        if let Value::Array(list) = &mut tools {
+            list.extend(mcp_tool_definitions());
+        }
+    }
+    tools
+}
+
+/// The tool schema of a session. Built without `--features mcp`, it is
+/// always exactly [`tool_definitions`].
+#[cfg(not(feature = "mcp"))]
+pub fn session_tool_definitions(_mcp_servers: &[String]) -> Value {
+    tool_definitions()
+}
+
+/// Schemas of `mcp_list`, `mcp_inspect` and `mcp_call`. Server tools are
+/// never listed here: the model discovers them on demand.
+#[cfg(feature = "mcp")]
+fn mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp_list",
+                "description": "List the tools of a configured MCP server (or of all servers) as a compact table of name and one-line description. Servers start on first use.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": { "type": "string", "description": "Server name; omit to list every configured server." }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp_inspect",
+                "description": "Show the input schema of one MCP tool. Call it before mcp_call.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": { "type": "string" },
+                        "tool": { "type": "string" }
+                    },
+                    "required": ["server", "tool"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp_call",
+                "description": "Call an MCP tool with arguments matching its input schema. Long output is digested and the full text saved under .mergen/logs/.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": { "type": "string" },
+                        "tool": { "type": "string" },
+                        "arguments": { "type": "object", "description": "Arguments for the tool (default {})." }
+                    },
+                    "required": ["server", "tool"]
+                }
+            }
+        }),
+    ]
 }
 
 /// OpenAI-compatible function tool definitions exposed to the model.
@@ -612,6 +693,12 @@ async fn dispatch_envelope(
         "checkpoint_update" => {
             plain(run_checkpoint_update(parse_args(name, args_json)?, ctx).await)
         }
+        #[cfg(feature = "mcp")]
+        "mcp_list" => run_mcp_list(parse_args(name, args_json)?, ctx).await,
+        #[cfg(feature = "mcp")]
+        "mcp_inspect" => run_mcp_inspect(parse_args(name, args_json)?, ctx).await,
+        #[cfg(feature = "mcp")]
+        "mcp_call" => run_mcp_call(parse_args(name, args_json)?, ctx).await,
         other => Err(Envelope::from_error_message(format!(
             "unknown tool `{other}`"
         ))),
@@ -627,6 +714,11 @@ fn check_tool_policy(name: &str, ctx: &ToolContext<'_>) -> Result<(), String> {
                 allowed.join(", ")
             ));
         }
+    }
+    if MCP_TOOL_NAMES.contains(&name) && ctx.mcp.is_none() {
+        return Err(format!(
+            "tool `{name}` is not permitted in this context: MCP servers are only reachable from the main agent"
+        ));
     }
     if name == "delegate" && ctx.depth >= delegate::MAX_DELEGATE_DEPTH {
         return Err(format!(
@@ -864,22 +956,7 @@ async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<Enve
     } else {
         // Long build/test output: keep the error blocks and the summary,
         // and save the full log for targeted reads.
-        let digest = axi::digest_log(&combined, ctx.max_output_lines);
-        envelope.body = digest.body;
-        envelope = envelope.field("clipped", true);
-        match save_log(ctx, "bash", &combined) {
-            Ok(log) => {
-                envelope = envelope.field("log", &log).with_next(format!(
-                    "read_file path={log} start_line={} end_line={} only if the excerpt above is not enough",
-                    digest.focus.0, digest.focus.1
-                ));
-            }
-            Err(err) => {
-                envelope
-                    .body
-                    .push_str(&format!("\n(full log could not be saved: {err})"));
-            }
-        }
+        envelope = attach_digest(envelope, ctx, "bash", &combined);
     }
 
     if envelope.ok {
@@ -890,6 +967,32 @@ async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<Enve
 }
 
 /// `0.3s`, `4.2s`, `75.0s`.
+/// Puts the digest of a long output into the envelope body and saves the
+/// full text under `.mergen/logs/<kind>-…`, with a `next:` hint pointing at
+/// the most relevant line range. Shared by `bash_exec` and `mcp_call`.
+fn attach_digest(
+    mut envelope: Envelope,
+    ctx: &ToolContext<'_>,
+    kind: &str,
+    text: &str,
+) -> Envelope {
+    let digest = axi::digest_log(text, ctx.max_output_lines);
+    envelope.body = digest.body;
+    envelope = envelope.field("clipped", true);
+    match save_log(ctx, kind, text) {
+        Ok(log) => envelope.field("log", &log).with_next(format!(
+            "read_file path={log} start_line={} end_line={} only if the excerpt above is not enough",
+            digest.focus.0, digest.focus.1
+        )),
+        Err(err) => {
+            envelope
+                .body
+                .push_str(&format!("\n(full log could not be saved: {err})"));
+            envelope
+        }
+    }
+}
+
 fn format_duration(duration: Duration) -> String {
     format!("{:.1}s", duration.as_secs_f64())
 }
@@ -945,9 +1048,11 @@ fn prune_logs(dir: &Path) {
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("log"))
         .filter_map(|p| {
             let name = p.file_name()?.to_str()?.to_string();
-            // Order by the timestamp segment, whatever the prefix.
-            let key = name.split_once('-').map(|(_, rest)| rest.to_string())?;
-            Some((key, p))
+            // Order by the trailing `<ts>-<pid>-<seq>` segments, whatever
+            // the prefix (`bash`, `edit`, `mcp-<server>-<tool>`).
+            let mut parts = name.rsplitn(4, '-');
+            let (seq, pid, ts) = (parts.next()?, parts.next()?, parts.next()?);
+            Some((format!("{ts}-{pid}-{seq}"), p))
         })
         .collect();
     if logs.len() <= MAX_LOG_FILES {
@@ -1307,8 +1412,8 @@ async fn run_delegate(args: DelegateArgs, ctx: &mut ToolContext<'_>) -> Result<S
 
     // The sub-agent never sees the parent's context. It gets its own copy of
     // the cwd (so it cannot move the parent, e.g. into a worktree), no
-    // delegate backend or schema (so it cannot spawn a sub-agent), and an
-    // allow-list the dispatcher enforces on every call.
+    // delegate backend or schema (so it cannot spawn a sub-agent), no MCP
+    // servers, and an allow-list the dispatcher enforces on every call.
     let mut child_cwd = ctx.cwd.clone();
     let mut child_ctx = ToolContext {
         memory: ctx.memory,
@@ -1325,6 +1430,7 @@ async fn run_delegate(args: DelegateArgs, ctx: &mut ToolContext<'_>) -> Result<S
         allowed_tools: Some(allowed),
         depth: ctx.depth.saturating_add(1),
         file_tracker: ctx.file_tracker,
+        mcp: None,
     };
 
     let result = crate::run_turn_core(
@@ -1836,6 +1942,280 @@ async fn run_checkpoint_update(
     Ok(response)
 }
 
+#[cfg(feature = "mcp")]
+#[derive(Debug, Deserialize)]
+struct McpListArgs {
+    #[serde(default)]
+    server: Option<String>,
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Debug, Deserialize)]
+struct McpInspectArgs {
+    server: String,
+    tool: String,
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Debug, Deserialize)]
+struct McpCallArgs {
+    server: String,
+    tool: String,
+    #[serde(default)]
+    arguments: Option<Value>,
+}
+
+/// Description characters kept per row of the `mcp_list` table.
+#[cfg(feature = "mcp")]
+const MCP_LIST_DESCRIPTION_CHARS: usize = 80;
+/// Description characters kept by `mcp_inspect`.
+#[cfg(feature = "mcp")]
+const MCP_INSPECT_DESCRIPTION_CHARS: usize = 1000;
+
+#[cfg(feature = "mcp")]
+fn mcp_manager<'a>(ctx: &ToolContext<'a>) -> Result<&'a crate::mcp::McpManager, Envelope> {
+    ctx.mcp.ok_or_else(|| {
+        Envelope::error(
+            "not_permitted",
+            "MCP servers are not available in this context",
+        )
+    })
+}
+
+/// The AXI envelope of a failed MCP request, with a hint that fits the cause.
+#[cfg(feature = "mcp")]
+fn mcp_error_envelope(err: &crate::mcp::McpError, server: &str, tool: Option<&str>) -> Envelope {
+    use crate::mcp::McpError;
+    let mut envelope = Envelope::error(err.code(), err.to_string()).field("server", server);
+    if let Some(tool) = tool {
+        envelope = envelope.field("tool", tool);
+    }
+    let hint = match err {
+        McpError::UnknownServer { known, .. } if known.is_empty() => {
+            "no MCP server is configured".to_string()
+        }
+        McpError::UnknownServer { known, .. } => {
+            format!("use one of the configured servers: {}", known.join(", "))
+        }
+        McpError::UnknownTool { server, .. } => format!("call mcp_list server={server}"),
+        McpError::Timeout { .. } => format!(
+            "the server restarts on the next call; raise timeout_secs in [mcp.servers.{server}] if the tool is slow"
+        ),
+        McpError::ProcessExited(_) => {
+            "the server restarts on the next call; if it keeps exiting, check its command and args".to_string()
+        }
+        McpError::RestartLimit(_) => format!(
+            "fix [mcp.servers.{server}] in mergen.toml, then /reset to try again"
+        ),
+        McpError::Spawn(_) => format!("check command and args in [mcp.servers.{server}]"),
+        McpError::Rpc { .. } => match tool {
+            Some(tool) => format!("check the arguments with mcp_inspect server={server} tool={tool}"),
+            None => "the server rejected the request; do not repeat it unchanged".to_string(),
+        },
+        McpError::Protocol(_) => "the server sent an invalid reply; do not repeat the call unchanged".to_string(),
+    };
+    envelope.with_next(hint)
+}
+
+/// Log name prefix of an MCP call: `mcp-<server>-<tool>`.
+#[cfg(feature = "mcp")]
+fn mcp_log_kind(server: &str, tool: &str) -> String {
+    let clean = |raw: &str| -> String {
+        raw.chars()
+            .take(40)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    format!("mcp-{}-{}", clean(server), clean(tool))
+}
+
+/// `mcp_list`: the tools of one or all servers as a TOON table.
+#[cfg(feature = "mcp")]
+async fn run_mcp_list(args: McpListArgs, ctx: &ToolContext<'_>) -> Result<Envelope, Envelope> {
+    let mcp = mcp_manager(ctx)?;
+    let requested = args
+        .server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let targets: Vec<String> = match requested {
+        Some(server) => vec![server.to_string()],
+        None => mcp.server_names(),
+    };
+
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut failures: Vec<(String, crate::mcp::McpError)> = Vec::new();
+    for server in &targets {
+        match mcp.list_tools(server).await {
+            Ok(tools) => rows.extend(tools.into_iter().map(|tool| {
+                vec![
+                    server.clone(),
+                    tool.name,
+                    crate::mcp::short_description(&tool.description, MCP_LIST_DESCRIPTION_CHARS),
+                ]
+            })),
+            Err(err) if requested.is_some() => return Err(mcp_error_envelope(&err, server, None)),
+            Err(err) => failures.push((server.clone(), err)),
+        }
+    }
+
+    let answered = targets.len() - failures.len();
+    let mut body = axi::toon_table("tools", &["server", "name", "description"], &rows);
+    if !failures.is_empty() {
+        let failed: Vec<Vec<String>> = failures
+            .iter()
+            .map(|(server, err)| vec![server.clone(), err.code().to_string(), err.to_string()])
+            .collect();
+        body.push('\n');
+        body.push_str(&axi::toon_table(
+            "errors",
+            &["server", "err", "message"],
+            &failed,
+        ));
+    }
+
+    if answered == 0 && !failures.is_empty() {
+        let code = failures[0].1.code();
+        let mut envelope = Envelope::error(code, body)
+            .field("servers", 0)
+            .field("failed", failures.len());
+        envelope =
+            envelope.with_next("fix the servers listed above; they restart on the next call");
+        return Err(envelope);
+    }
+
+    let mut envelope = Envelope::ok(body)
+        .field("servers", answered)
+        .field("tools", rows.len());
+    if !failures.is_empty() {
+        envelope = envelope.field("failed", failures.len());
+    }
+    if !rows.is_empty() {
+        envelope =
+            envelope.with_next("call mcp_inspect server=<server> tool=<name> before mcp_call");
+    }
+    Ok(envelope)
+}
+
+/// `mcp_inspect`: the input schema of exactly one tool.
+#[cfg(feature = "mcp")]
+async fn run_mcp_inspect(
+    args: McpInspectArgs,
+    ctx: &ToolContext<'_>,
+) -> Result<Envelope, Envelope> {
+    let mcp = mcp_manager(ctx)?;
+    let tool = mcp
+        .tool(&args.server, &args.tool)
+        .await
+        .map_err(|err| mcp_error_envelope(&err, &args.server, Some(&args.tool)))?;
+
+    let schema = serde_json::to_string(&tool.input_schema).unwrap_or_else(|_| "{}".to_string());
+    let description = crate::mcp::short_description(
+        &tool
+            .description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        MCP_INSPECT_DESCRIPTION_CHARS,
+    );
+    let mut envelope = Envelope::ok("")
+        .field("server", &args.server)
+        .field("tool", &tool.name);
+
+    let limit = ctx.max_output_chars.max(2000);
+    let shown = if schema.chars().count() > limit {
+        let pretty = serde_json::to_string_pretty(&tool.input_schema).unwrap_or_default();
+        let kind = format!("{}-schema", mcp_log_kind(&args.server, &tool.name));
+        envelope = envelope.field("clipped", true);
+        match save_log(ctx, &kind, &pretty) {
+            Ok(log) => {
+                envelope = envelope
+                    .field("log", &log)
+                    .with_next(format!("read_file path={log} for the full schema"));
+            }
+            Err(err) => {
+                envelope = envelope.with_next(format!("the full schema could not be saved: {err}"))
+            }
+        }
+        let mut clipped: String = schema.chars().take(limit).collect();
+        clipped.push_str(" …");
+        clipped
+    } else {
+        schema
+    };
+    envelope.body = format!("description: {description}\ninput_schema: {shown}");
+    Ok(envelope)
+}
+
+/// `mcp_call`: runs one tool; long output is digested like `bash_exec`.
+#[cfg(feature = "mcp")]
+async fn run_mcp_call(args: McpCallArgs, ctx: &ToolContext<'_>) -> Result<Envelope, Envelope> {
+    let mcp = mcp_manager(ctx)?;
+    let arguments = match args.arguments {
+        None | Some(Value::Null) => json!({}),
+        Some(value @ Value::Object(_)) => value,
+        Some(_) => {
+            return Err(
+                Envelope::error("invalid_args", "`arguments` must be a JSON object")
+                    .field("server", &args.server)
+                    .field("tool", &args.tool)
+                    .with_next(format!(
+                        "call mcp_inspect server={} tool={} for the expected arguments",
+                        args.server, args.tool
+                    )),
+            )
+        }
+    };
+
+    let started = Instant::now();
+    let result = mcp
+        .call_tool(&args.server, &args.tool, arguments)
+        .await
+        .map_err(|err| mcp_error_envelope(&err, &args.server, Some(&args.tool)))?;
+    let output = crate::mcp::render_call_result(&result);
+    let lines = output.text.lines().count();
+
+    let mut envelope = Envelope::ok("")
+        .field("server", &args.server)
+        .field("tool", &args.tool)
+        .field("blocks", output.blocks)
+        .field("dur", format_duration(started.elapsed()))
+        .field("lines", lines);
+    if output.text.trim().is_empty() {
+        envelope.body = "(no content)".to_string();
+    } else if lines <= ctx.max_output_lines && output.text.chars().count() <= ctx.max_output_chars {
+        envelope.body = output.text;
+    } else {
+        envelope = attach_digest(
+            envelope,
+            ctx,
+            &mcp_log_kind(&args.server, &args.tool),
+            &output.text,
+        );
+    }
+
+    if output.is_error {
+        envelope.ok = false;
+        envelope
+            .fields
+            .insert(0, ("err".to_string(), "mcp_tool_error".to_string()));
+        if envelope.next.is_none() {
+            envelope = envelope.with_next(format!(
+                "check the arguments with mcp_inspect server={} tool={}",
+                args.server, args.tool
+            ));
+        }
+        return Err(envelope);
+    }
+    Ok(envelope)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1989,6 +2369,7 @@ mod tests {
             allowed_tools: None,
             depth: 0,
             file_tracker: None,
+            mcp: None,
         }
     }
 
@@ -2455,6 +2836,7 @@ exit 101"#;
             allowed_tools: None,
             depth: 0,
             file_tracker: None,
+            mcp: None,
         };
 
         let start_res = execute_tool(
@@ -2524,6 +2906,7 @@ exit 101"#;
             allowed_tools: None,
             depth: 0,
             file_tracker: None,
+            mcp: None,
         };
 
         skills::save_skill(&skills_dir, "check_disk", "Inspect disk space", "df -h")
@@ -2574,6 +2957,7 @@ exit 101"#;
             allowed_tools: None,
             depth: 0,
             file_tracker: None,
+            mcp: None,
         };
 
         let write_res = execute_tool(
@@ -2668,6 +3052,7 @@ exit 101"#;
             allowed_tools: None,
             depth: 0,
             file_tracker: None,
+            mcp: None,
         };
 
         // 1. Start checkpoint with use_worktree = true
@@ -2797,6 +3182,7 @@ exit 101"#;
             allowed_tools: None,
             depth: 0,
             file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool(
@@ -2942,6 +3328,7 @@ exit 101"#;
             allowed_tools: None,
             depth: 0,
             file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool(
@@ -2986,6 +3373,7 @@ exit 101"#;
             allowed_tools: None,
             depth: 0,
             file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool("delegate", r#"{"task":"   "}"#, &mut ctx).await;
@@ -3021,6 +3409,7 @@ exit 101"#;
             allowed_tools: None,
             depth: 0,
             file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool(
@@ -3070,6 +3459,7 @@ exit 101"#;
             allowed_tools: None,
             depth: 0,
             file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool(
@@ -3111,6 +3501,7 @@ exit 101"#;
             allowed_tools: None,
             depth: 0,
             file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool("delegate", r#"{"task":"anything"}"#, &mut ctx).await;
@@ -3197,6 +3588,7 @@ exit 101"#;
             allowed_tools: None,
             depth: 0,
             file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool(
@@ -3296,6 +3688,7 @@ exit 101"#;
             allowed_tools: None,
             depth: 0,
             file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool(
@@ -3399,6 +3792,7 @@ exit 101"#;
             allowed_tools: None,
             depth: 1,
             file_tracker: None,
+            mcp: None,
         };
 
         let res = execute_tool("delegate", r#"{"task":"nested"}"#, &mut ctx).await;
@@ -4029,6 +4423,382 @@ exit 101"#;
             .output
             .ends_with("next: call load_skill with one of the names listed above"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ------------------------------------------------------------------
+    // v0.9: MCP meta-tools (`--features mcp`).
+    // ------------------------------------------------------------------
+
+    fn schema_tool_names(schema: &Value) -> Vec<String> {
+        schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn the_mcp_meta_tools_are_offered_only_when_a_server_is_configured() {
+        // No server: the schema is byte-for-byte the built-in one (zero tokens).
+        assert_eq!(session_tool_definitions(&[]), tool_definitions());
+        let with = schema_tool_names(&session_tool_definitions(&["fake".to_string()]));
+        let base = schema_tool_names(&tool_definitions());
+        assert_eq!(&with[..base.len()], &base[..]);
+        assert_eq!(&with[base.len()..], MCP_TOOL_NAMES);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn mcp_list_inspect_and_call_speak_axi_and_toon_end_to_end() {
+        let root = unique_test_root("mcp_e2e");
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = crate::mcp::test_support::fake_manager("normal", None, &root);
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+        ctx.mcp = Some(&manager);
+
+        // mcp_list: a TOON table of names and one-line descriptions only.
+        let res = execute_tool("mcp_list", "{}", &mut ctx).await;
+        assert!(!res.is_error, "{}", res.output);
+        let lines: Vec<&str> = res.output.lines().collect();
+        assert_eq!(lines[0], "ok=true servers=1 tools=6");
+        assert_eq!(lines[1], "tools[6]{server,name,description}:");
+        assert_eq!(lines[2], "  fake,echo,Echo the given text back.");
+        assert_eq!(lines[3], "  fake,long_output,Print a long build log");
+        assert_eq!(
+            lines.last().copied(),
+            Some("next: call mcp_inspect server=<server> tool=<name> before mcp_call")
+        );
+        assert!(!res.output.contains("second line"), "{}", res.output);
+        assert!(
+            !res.output.contains("properties"),
+            "no schema in the listing"
+        );
+
+        // mcp_inspect: exactly one schema.
+        let res = execute_tool(
+            "mcp_inspect",
+            r#"{"server":"fake","tool":"echo"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        assert!(
+            res.output.starts_with("ok=true server=fake tool=echo\n"),
+            "{}",
+            res.output
+        );
+        assert!(
+            res.output.contains(r#""required":["text"]"#),
+            "{}",
+            res.output
+        );
+        assert!(res
+            .output
+            .contains("This second line never reaches mcp_list."));
+        for other in ["long_output", "env_dump", "sleep", "crash"] {
+            assert!(!res.output.contains(other), "{other} leaked into inspect");
+        }
+
+        // mcp_call: short text comes back verbatim, with no `next:` hint.
+        let res = execute_tool(
+            "mcp_call",
+            r#"{"server":"fake","tool":"echo","arguments":{"text":"merhaba ğ 🚀"}}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        let (status, body) = res.output.split_once('\n').unwrap();
+        assert!(
+            status.starts_with("ok=true server=fake tool=echo blocks=1 dur="),
+            "{status}"
+        );
+        assert!(status.ends_with(" lines=1"), "{status}");
+        assert_eq!(body, "echo: merhaba ğ 🚀 (ping answered: true)");
+
+        // Long output: digested like bash_exec, full log under .mergen/logs/.
+        let res = execute_tool(
+            "mcp_call",
+            r#"{"server":"fake","tool":"long_output"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        let status = res.output.lines().next().unwrap();
+        assert!(
+            status.contains(" lines=300 clipped=true log=.mergen/logs/mcp-fake-long_output-"),
+            "{status}"
+        );
+        assert!(
+            res.output.contains("error[E0308]: mismatched types"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.lines().count() < 60, "digested: {}", res.output);
+        let log = status.split("log=").nth(1).unwrap();
+        let saved = std::fs::read_to_string(root.join(log)).unwrap();
+        assert_eq!(saved.lines().count(), 300, "the full text is kept");
+        let next = res.output.lines().last().unwrap();
+        assert!(
+            next.starts_with(&format!("next: read_file path={log} start_line=")),
+            "{next}"
+        );
+
+        // A tool-level error is an AXI error with a hint.
+        let res = execute_tool("mcp_call", r#"{"server":"fake","tool":"fail"}"#, &mut ctx).await;
+        assert!(res.is_error);
+        assert!(
+            res.output
+                .starts_with("ok=false err=mcp_tool_error server=fake tool=fail"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.contains("path must be absolute"));
+        assert!(res
+            .output
+            .ends_with("next: check the arguments with mcp_inspect server=fake tool=fail"));
+
+        // Bad arguments and unknown names never reach the server.
+        let res = execute_tool(
+            "mcp_call",
+            r#"{"server":"fake","tool":"echo","arguments":"hi"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            res.output.starts_with("ok=false err=invalid_args"),
+            "{}",
+            res.output
+        );
+        let res = execute_tool(
+            "mcp_call",
+            r#"{"server":"fake","tool":"made_up"}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            res.output
+                .starts_with("ok=false err=unknown_tool server=fake tool=made_up"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.ends_with("next: call mcp_list server=fake"));
+        let res = execute_tool("mcp_list", r#"{"server":"ghost"}"#, &mut ctx).await;
+        assert!(
+            res.output
+                .starts_with("ok=false err=unknown_server server=ghost"),
+            "{}",
+            res.output
+        );
+        assert!(res
+            .output
+            .ends_with("next: use one of the configured servers: fake"));
+
+        manager.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn mcp_timeouts_and_crashes_are_axi_errors_and_the_server_recovers() {
+        let root = unique_test_root("mcp_fail");
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = crate::mcp::test_support::fake_manager("normal", Some(1), &root);
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+        ctx.mcp = Some(&manager);
+
+        let res = execute_tool("mcp_call", r#"{"server":"fake","tool":"sleep"}"#, &mut ctx).await;
+        assert!(res.is_error);
+        assert!(
+            res.output
+                .starts_with("ok=false err=mcp_timeout server=fake tool=sleep"),
+            "{}",
+            res.output
+        );
+        assert!(
+            res.output
+                .contains("raise timeout_secs in [mcp.servers.fake]"),
+            "{}",
+            res.output
+        );
+
+        let res = execute_tool("mcp_call", r#"{"server":"fake","tool":"crash"}"#, &mut ctx).await;
+        assert!(res.is_error);
+        assert!(
+            res.output
+                .starts_with("ok=false err=mcp_process_exited server=fake tool=crash"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.contains("exit code 3"), "{}", res.output);
+        assert!(
+            res.output.contains("fatal: simulated crash"),
+            "{}",
+            res.output
+        );
+
+        let res = execute_tool(
+            "mcp_call",
+            r#"{"server":"fake","tool":"echo","arguments":{"text":"ok"}}"#,
+            &mut ctx,
+        )
+        .await;
+        assert!(!res.is_error, "restarted cleanly: {}", res.output);
+
+        manager.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn delegates_cannot_reach_mcp_servers() {
+        let root = unique_test_root("mcp_delegate");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("keep.txt"), "original\n").unwrap();
+        let manager = crate::mcp::test_support::fake_manager("normal", None, &root);
+        let store = MemoryStore::open_in_memory().unwrap();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut cwd = root.clone();
+        let schema = session_tool_definitions(&manager.server_names());
+        assert!(schema_tool_names(&schema).contains(&"mcp_call".to_string()));
+
+        let read_ok = || assistant_tool_call("r", "read_file", r#"{"path":"keep.txt"}"#);
+        let scripted = Arc::new(ScriptedBackend::new(vec![
+            assistant_tool_call("m1", "mcp_list", "{}"),
+            read_ok(),
+            assistant_tool_call(
+                "m2",
+                "mcp_call",
+                &json_args(
+                    json!({ "server": "fake", "tool": "echo", "arguments": { "text": "x" } }),
+                ),
+            ),
+            read_ok(),
+            assistant_tool_call(
+                "m3",
+                "mcp_inspect",
+                &json_args(json!({ "server": "fake", "tool": "echo" })),
+            ),
+            assistant_text("No MCP for me."),
+        ]));
+        let backend: Arc<dyn crate::ChatBackend + Send + Sync> = scripted.clone();
+        let mut usage = DelegateUsage::default();
+        for mode in ["readonly", "edit"] {
+            let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+            ctx.full_tool_schema = Some(&schema);
+            ctx.delegate_backend = Some(&backend);
+            ctx.delegate_usage = Some(&mut usage);
+            ctx.mcp = Some(&manager);
+            let res = execute_tool(
+                "delegate",
+                &json_args(json!({ "task": "use MCP", "mode": mode, "max_turns": 8 })),
+                &mut ctx,
+            )
+            .await;
+            assert!(!res.is_error, "{}", res.output);
+            if mode == "readonly" {
+                let results = scripted.seen_tool_results.lock().unwrap().clone();
+                assert_eq!(results.len(), 5, "{results:?}");
+                for (tool, result) in ["mcp_list", "mcp_call", "mcp_inspect"]
+                    .iter()
+                    .zip(results.iter().step_by(2))
+                {
+                    assert!(
+                        result.contains(&format!("tool `{tool}` is not permitted")),
+                        "{tool} must be refused, got: {result}"
+                    );
+                }
+                // Refill the script for the edit-mode run.
+                *scripted.turns.lock().unwrap() = vec![
+                    assistant_tool_call("m4", "mcp_list", "{}"),
+                    assistant_text("Still no MCP."),
+                ];
+            } else {
+                let results = scripted.seen_tool_results.lock().unwrap().clone();
+                assert_eq!(results.len(), 1, "{results:?}");
+                assert!(
+                    results[0].contains("tool `mcp_list` is not permitted"),
+                    "{results:?}"
+                );
+            }
+        }
+        for names in scripted.seen_schemas.lock().unwrap().iter() {
+            assert!(
+                !names.iter().any(|n| n.starts_with("mcp_")),
+                "a delegate was offered an MCP tool: {names:?}"
+            );
+        }
+        assert!(
+            manager.running_servers().await.is_empty(),
+            "no server was spawned on a delegate's behalf"
+        );
+
+        // Defense in depth: a context without MCP access refuses the tools
+        // even with no allow-list at all.
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+        let res = execute_tool("mcp_list", "{}", &mut ctx).await;
+        assert!(res.is_error);
+        assert!(
+            res.output
+                .contains("MCP servers are only reachable from the main agent"),
+            "{}",
+            res.output
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(feature = "mcp"))]
+    #[tokio::test]
+    async fn without_the_mcp_feature_no_mcp_tool_schema_or_prompt_line_exists() {
+        let raw = r#"
+            api_url = "http://127.0.0.1:1/v1"
+            model = "m"
+            [mcp.servers.filesystem]
+            command = "npx"
+        "#;
+        let cfg: crate::config::Config = toml::from_str(raw).unwrap();
+        assert!(
+            cfg.mcp.is_some(),
+            "the table still parses (and round-trips)"
+        );
+        assert!(crate::configured_mcp_servers(&cfg).is_empty());
+        let mcp = crate::SessionMcp::from_config(&cfg, Path::new("."));
+        assert!(mcp.server_names().is_empty());
+
+        let schema = session_tool_definitions(&["filesystem".to_string()]);
+        assert_eq!(schema, tool_definitions());
+        assert!(!schema_tool_names(&schema)
+            .iter()
+            .any(|n| n.starts_with("mcp_")));
+        assert_eq!(crate::mcp_prompt_line(&mcp.server_names()), None);
+
+        let root = unique_test_root("no_mcp");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        let mut cwd = root.clone();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut ctx = test_ctx(&store, &skills_dir, &planning_dir, &root, &mut cwd);
+        ctx.mcp = Some(&mcp);
+        let res = execute_tool("mcp_list", "{}", &mut ctx).await;
+        assert!(res.is_error);
+        assert!(
+            res.output.starts_with("ok=false err=unknown_tool"),
+            "{}",
+            res.output
+        );
+        mcp.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }

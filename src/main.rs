@@ -3,6 +3,8 @@ mod axi;
 mod config;
 mod delegate;
 mod gauge;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod memory;
 mod playbooks;
 mod skills;
@@ -40,6 +42,64 @@ pub(crate) struct ChatMessage {
     pub(crate) tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
+}
+
+/// The MCP servers of a session. Without `--features mcp` this is an empty
+/// placeholder, so no MCP code is compiled in at all.
+#[cfg(feature = "mcp")]
+pub(crate) type SessionMcp = mcp::McpManager;
+/// The MCP servers of a session. Without `--features mcp` this is an empty
+/// placeholder, so no MCP code is compiled in at all.
+#[cfg(not(feature = "mcp"))]
+pub(crate) type SessionMcp = NoMcp;
+
+/// Stand-in for the MCP manager in builds without the `mcp` feature.
+#[cfg(not(feature = "mcp"))]
+#[derive(Debug, Default)]
+pub(crate) struct NoMcp;
+
+#[cfg(not(feature = "mcp"))]
+impl NoMcp {
+    /// Warns (on stderr) when servers are configured but cannot be used.
+    pub(crate) fn from_config(cfg: &config::Config, _cwd: &Path) -> Self {
+        if cfg.mcp.as_ref().is_some_and(|m| !m.servers.is_empty()) {
+            eprintln!(
+                "[mcp] `[mcp.servers.*]` is configured but this binary was built without `--features mcp`; ignoring it"
+            );
+        }
+        Self
+    }
+
+    pub(crate) fn server_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(crate) async fn shutdown_all(&self) {}
+}
+
+/// Names of the usable MCP servers in `cfg` (always empty without the
+/// `mcp` feature). Decides whether the MCP meta-tools are offered at all.
+pub(crate) fn configured_mcp_servers(cfg: &config::Config) -> Vec<String> {
+    #[cfg(feature = "mcp")]
+    {
+        mcp::valid_server_names(cfg)
+    }
+    #[cfg(not(feature = "mcp"))]
+    {
+        let _ = cfg;
+        Vec::new()
+    }
+}
+
+/// The single static line that announces lazily started MCP servers.
+pub(crate) fn mcp_prompt_line(servers: &[String]) -> Option<String> {
+    if servers.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Configured MCP servers (lazy): {}. Use mcp_list -> mcp_inspect -> mcp_call.",
+        servers.join(", ")
+    ))
 }
 
 pub(crate) fn system_chat_message(content: String) -> ChatMessage {
@@ -801,6 +861,8 @@ pub(crate) const TOOL_OUTPUT_CONTRACT: &str = concat!(
 /// 3. Deterministic 1-line-per-skill `skills/` index
 /// 4. Deterministic 1-line-per-playbook `SKILL.md` index (name + one-line description only;
 ///    full playbook bodies are never embedded and must be fetched with `load_skill`)
+/// 5. With `--features mcp` and configured servers: one static line naming
+///    them (never a tool list or schema)
 ///
 /// No timestamps or dynamic counters are included so LLM prefix prompt caching stays intact.
 pub(crate) fn build_fixed_system_prompt(
@@ -809,6 +871,7 @@ pub(crate) fn build_fixed_system_prompt(
     skills_dir: &Path,
     workspace_root: &Path,
     home_dir: Option<&Path>,
+    mcp_servers: &[String],
 ) -> String {
     let soul = std::fs::read_to_string(soul_path).unwrap_or_else(|_| {
         format!("You are Mergen, a concise terminal AI agent.\n\n{TOOL_OUTPUT_CONTRACT}")
@@ -818,13 +881,20 @@ pub(crate) fn build_fixed_system_prompt(
         .unwrap_or_else(|e| format!("(failed to index skills: {e})"));
     let playbook_index = playbooks::build_playbook_index(workspace_root, home_dir);
 
-    format!(
+    let mut prompt = format!(
         "{}\n\n---\n\n# Hot Memory (MEMORY.md)\n{}\n\n---\n\n# Skills Index (use `read_skill` before executing an unfamiliar skill)\n{}\n\n---\n\n# Playbooks Index (use `load_skill` to read a SKILL.md playbook before following its steps)\n{}",
         soul.trim(),
         hot_memory.trim(),
         skills_index.trim(),
         playbook_index.trim()
-    )
+    );
+    // Server names only: tool lists and schemas are fetched on demand, so
+    // this line is as static as the rest of the prefix.
+    if let Some(line) = mcp_prompt_line(mcp_servers) {
+        prompt.push_str("\n\n---\n\n");
+        prompt.push_str(&line);
+    }
+    prompt
 }
 
 pub(crate) fn planning_dir_for_checkpoint(
@@ -1429,6 +1499,8 @@ pub(crate) struct CliTurnEnv<'a> {
     pub(crate) config: &'a Config,
     /// File versions the agent has seen, for `edit_file`'s stale check.
     pub(crate) file_tracker: &'a tools::FileTracker,
+    /// The session's MCP servers (an empty placeholder without `mcp`).
+    pub(crate) mcp: &'a SessionMcp,
 }
 
 /// Runs one CLI turn and merges its delegate usage into the session totals.
@@ -1467,6 +1539,7 @@ where
             allowed_tools: None,
             depth: 0,
             file_tracker: Some(env.file_tracker),
+            mcp: Some(env.mcp),
         };
         run_agent_turn(
             client,
@@ -1644,13 +1717,15 @@ async fn run_web_mode(host: &str, port: u16) -> Result<(), String> {
 
     let base_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let session_id = cli_session_id(&base_cwd);
-    let tools_schema = tools::tool_definitions();
+    let mcp = SessionMcp::from_config(&resolved.cfg, &base_cwd);
+    let tools_schema = tools::session_tool_definitions(&mcp.server_names());
     let system_prompt = build_fixed_system_prompt(
         &resolved.soul_path,
         &resolved.memory_path,
         &resolved.skills_dir,
         &base_cwd,
         resolved.home_dir.as_deref(),
+        &mcp.server_names(),
     );
 
     let state = Arc::new(web::WebState {
@@ -1671,6 +1746,7 @@ async fn run_web_mode(host: &str, port: u16) -> Result<(), String> {
         config_path: config::discover_config_path(),
         cwd: tokio::sync::Mutex::new(base_cwd.clone()),
         files: tools::FileTracker::default(),
+        mcp,
     });
 
     web::serve(state).await
@@ -1756,7 +1832,9 @@ async fn run() -> Result<(), String> {
     // this session pinned to the same provider (warm prompt cache).
     let session_id = cli_session_id(&base_cwd);
 
-    let tools_schema = tools::tool_definitions();
+    // MCP servers are only named here; each starts on first use.
+    let mcp = SessionMcp::from_config(&resolved.cfg, &base_cwd);
+    let tools_schema = tools::session_tool_definitions(&mcp.server_names());
     let max_output_lines = resolved.cfg.max_output_lines.max(1);
     let max_output_chars = resolved.cfg.max_output_chars.max(256);
 
@@ -1766,6 +1844,7 @@ async fn run() -> Result<(), String> {
         &resolved.skills_dir,
         &base_cwd,
         resolved.home_dir.as_deref(),
+        &mcp.server_names(),
     );
     let mut messages = vec![system_chat_message(system_prompt)];
     let mut session_telemetry = SessionTelemetry::default();
@@ -1800,10 +1879,11 @@ async fn run() -> Result<(), String> {
         session_id: &session_id,
         config: &resolved.cfg,
         file_tracker: &file_tracker,
+        mcp: &mcp,
     };
 
     if let CliMode::OneShot(prompt) = mode {
-        run_cli_turn(
+        let result = run_cli_turn(
             &client,
             &turn_env,
             &mut messages,
@@ -1812,7 +1892,9 @@ async fn run() -> Result<(), String> {
             &mut session_telemetry,
             &mut observer,
         )
-        .await?;
+        .await;
+        mcp.shutdown_all().await;
+        result?;
         return Ok(());
     }
 
@@ -1926,12 +2008,15 @@ async fn run() -> Result<(), String> {
                     &resolved.skills_dir,
                     &base_cwd,
                     resolved.home_dir.as_deref(),
+                    &mcp.server_names(),
                 );
                 messages.clear();
                 messages.push(system_chat_message(fresh_prefix));
                 active_cwd = base_cwd.clone();
                 session_telemetry.reset();
                 file_tracker.clear();
+                // Running MCP servers stop; they start again on next use.
+                mcp.shutdown_all().await;
                 eprintln!(
                     "[reset] conversation cleared, fixed system prompt rebuilt and telemetry zeroed."
                 );
@@ -1969,6 +2054,7 @@ async fn run() -> Result<(), String> {
         }
     }
 
+    mcp.shutdown_all().await;
     Ok(())
 }
 
@@ -2063,6 +2149,7 @@ mod tests {
             Path::new("skills"),
             Path::new("."),
             None,
+            &[],
         );
         let soul_idx = prompt.find("Mergen").expect("soul present");
         let mem_idx = prompt
@@ -2420,6 +2507,7 @@ mod tests {
             memory_path: String::new(),
             context_window: None,
             pricing: None,
+            mcp: None,
         };
         std::env::set_var("MERGEN_TEST_KEY", "test-key");
 
@@ -2556,6 +2644,7 @@ mod tests {
             memory_path: String::new(),
             context_window: None,
             pricing: None,
+            mcp: None,
         }
     }
 
@@ -2575,6 +2664,7 @@ mod tests {
             memory_path: String::new(),
             context_window: None,
             pricing: None,
+            mcp: None,
         };
         let mut client = LlmClient::from_config(&cfg, true).expect("client");
         client.retry = RetryPolicy {
@@ -2854,6 +2944,7 @@ mod tests {
             session_id: "telemetry-test",
             config: &plain_config(),
             file_tracker: &tools::FileTracker::default(),
+            mcp: &SessionMcp::from_config(&plain_config(), Path::new(".")),
         };
         let mut messages = vec![system_chat_message("fixed prefix".to_string())];
         let mut cwd = root.clone();
@@ -2949,6 +3040,7 @@ mod tests {
                 &root.join("skills"),
                 &root,
                 None,
+                &[],
             )
         };
         let prefix = build_prefix();
@@ -3008,6 +3100,7 @@ mod tests {
             session_id: "prefix-test",
             config: &config,
             file_tracker: &tracker,
+            mcp: &SessionMcp::from_config(&plain_config(), Path::new(".")),
         };
         let mut messages = vec![system_chat_message(prefix.clone())];
         let mut cwd = root.clone();
@@ -3164,7 +3257,153 @@ mod tests {
             &missing.join("skills"),
             &missing,
             None,
+            &[],
         );
         assert!(prompt.contains(TOOL_OUTPUT_CONTRACT));
+    }
+
+    #[test]
+    fn the_mcp_prompt_line_is_one_static_line_of_server_names() {
+        assert_eq!(mcp_prompt_line(&[]), None);
+        let servers = vec!["filesystem".to_string(), "github".to_string()];
+        assert_eq!(
+            mcp_prompt_line(&servers).as_deref(),
+            Some("Configured MCP servers (lazy): filesystem, github. Use mcp_list -> mcp_inspect -> mcp_call.")
+        );
+        let missing = std::env::temp_dir().join("mergen_no_such_soul_dir");
+        let build = |servers: &[String]| {
+            build_fixed_system_prompt(
+                &missing.join("SOUL.md"),
+                &missing.join("MEMORY.md"),
+                &missing.join("skills"),
+                &missing,
+                None,
+                servers,
+            )
+        };
+        let without = build(&[]);
+        let with = build(&servers);
+        assert!(!without.contains("MCP servers"));
+        assert_eq!(
+            with,
+            format!("{without}\n\n---\n\n{}", mcp_prompt_line(&servers).unwrap()),
+            "the line is appended after the existing prefix, nothing else changes"
+        );
+        assert_eq!(with.as_bytes(), build(&servers).as_bytes());
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn mcp_turns_never_touch_the_system_prefix() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("mergen_mcp_prefix_{nanos}"));
+        std::fs::create_dir_all(root.join("skills")).unwrap();
+        std::fs::write(root.join("SOUL.md"), "# Soul\n").unwrap();
+        let mcp = mcp::test_support::fake_manager("normal", None, &root);
+        let prefix = build_fixed_system_prompt(
+            &root.join("SOUL.md"),
+            &root.join("MEMORY.md"),
+            &root.join("skills"),
+            &root,
+            None,
+            &mcp.server_names(),
+        );
+        assert!(prefix.ends_with(
+            "Configured MCP servers (lazy): fake. Use mcp_list -> mcp_inspect -> mcp_call."
+        ));
+
+        let call = |name: &str, args: &str| assistant_reply("", Some((name, args)));
+        let backend = RecordingBackend {
+            replies: std::sync::Mutex::new(
+                vec![
+                    (call("mcp_list", "{}"), usage(1_000, 20)),
+                    (
+                        call("mcp_inspect", r#"{"server":"fake","tool":"echo"}"#),
+                        usage(1_100, 20),
+                    ),
+                    (
+                        call(
+                            "mcp_call",
+                            r#"{"server":"fake","tool":"echo","arguments":{"text":"hi"}}"#,
+                        ),
+                        usage(1_200, 20),
+                    ),
+                    (assistant_reply("done", None), usage(1_300, 10)),
+                ]
+                .into(),
+            ),
+            requests: std::sync::Mutex::new(Vec::new()),
+        };
+        let delegate_backend: Arc<dyn ChatBackend + Send + Sync> =
+            Arc::new(QueueBackend::new(vec![]));
+        let store = MemoryStore::open_in_memory().unwrap();
+        let schema = tools::session_tool_definitions(&mcp.server_names());
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let config = plain_config();
+        let tracker = tools::FileTracker::default();
+        let env = CliTurnEnv {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            workspace_root: &root,
+            home_dir: None,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            max_iterations: 6,
+            tools_schema: &schema,
+            delegate_backend: &delegate_backend,
+            session_id: "mcp-prefix-test",
+            config: &config,
+            file_tracker: &tracker,
+            mcp: &mcp,
+        };
+        let mut messages = vec![system_chat_message(prefix.clone())];
+        let mut cwd = root.clone();
+        let mut telemetry = SessionTelemetry::default();
+        let mut observer = CliTurnObserver;
+        run_cli_turn(
+            &backend,
+            &env,
+            &mut messages,
+            &mut cwd,
+            "use the fake server",
+            &mut telemetry,
+            &mut observer,
+        )
+        .await
+        .expect("turn");
+
+        let requests = backend.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 4);
+        for (i, request) in requests.iter().enumerate() {
+            assert_eq!(
+                request[0].content.as_deref().unwrap().as_bytes(),
+                prefix.as_bytes(),
+                "call {i} changed the system prompt"
+            );
+            if i > 0 {
+                let before = serialized(&requests[i - 1]);
+                assert_eq!(&serialized(request)[..before.len()], &before[..]);
+            }
+        }
+        let tools: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.as_deref().unwrap())
+            .collect();
+        assert!(
+            tools[0].starts_with("ok=true servers=1 tools=6\ntools[6]{server,name,description}:")
+        );
+        assert!(tools[1].starts_with("ok=true server=fake tool=echo\n"));
+        assert!(tools[2].contains("echo: hi (ping answered: true)"));
+        for tool in &tools {
+            assert!(tool.lines().last().unwrap().starts_with("[gauge turn="));
+        }
+        mcp.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

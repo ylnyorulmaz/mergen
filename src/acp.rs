@@ -43,11 +43,13 @@ impl AcpRuntime {
         client: Arc<dyn ChatBackend>,
         memory_store: Arc<MemoryStore>,
     ) -> Self {
+        let tools_schema =
+            tools::session_tool_definitions(&crate::configured_mcp_servers(&resolved.cfg));
         Self {
             resolved,
             client,
             memory_store,
-            tools_schema: tools::tool_definitions(),
+            tools_schema,
             delegate_backend: None,
         }
     }
@@ -71,6 +73,9 @@ struct SessionState {
     telemetry: SessionTelemetry,
     /// File versions the agent has seen, for `edit_file`'s stale check.
     files: crate::tools::FileTracker,
+    /// MCP servers of this session, started lazily in its `cwd` and stopped
+    /// on `/reset` or when the session is dropped.
+    mcp: crate::SessionMcp,
 }
 
 struct PromptJob {
@@ -276,12 +281,14 @@ fn handle_session_new(
     let planning_dir = cwd.join(DEFAULT_PLANNING_DIR);
 
     let session_id = generate_session_id();
+    let mcp = crate::SessionMcp::from_config(&runtime.resolved.cfg, &cwd);
     let system_prompt = build_fixed_system_prompt(
         &runtime.resolved.soul_path,
         &runtime.resolved.memory_path,
         &runtime.resolved.skills_dir,
         &cwd,
         runtime.resolved.home_dir.as_deref(),
+        &mcp.server_names(),
     );
 
     let state = SessionState {
@@ -292,6 +299,7 @@ fn handle_session_new(
         messages: vec![system_chat_message(system_prompt)],
         telemetry: SessionTelemetry::default(),
         files: crate::tools::FileTracker::default(),
+        mcp,
     };
 
     let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<PromptJob>();
@@ -508,12 +516,14 @@ async fn process_prompt_job(
                 &runtime.resolved.skills_dir,
                 &session.base_cwd,
                 runtime.resolved.home_dir.as_deref(),
+                &session.mcp.server_names(),
             );
             session.messages.clear();
             session.messages.push(system_chat_message(fresh_prefix));
             session.cwd = session.base_cwd.clone();
             session.telemetry.reset();
             session.files.clear();
+            session.mcp.shutdown_all().await;
             let _ = out_tx.send(agent_message_chunk(
                 &session.id,
                 "Conversation cleared, fixed system prompt rebuilt and telemetry zeroed.",
@@ -603,6 +613,7 @@ async fn run_prompt_with_engine(
         allowed_tools: None,
         depth: 0,
         file_tracker: Some(&session.files),
+        mcp: Some(&session.mcp),
     };
 
     let mut observer = AcpTurnObserver::new(session.id.clone(), out_tx.clone());
@@ -1027,6 +1038,7 @@ mod tests {
             memory_path: memory_path.to_string_lossy().to_string(),
             context_window: None,
             pricing: None,
+            mcp: None,
         };
         let resolved = ResolvedConfig {
             cfg,
@@ -1779,6 +1791,7 @@ mod tests {
             memory_path: memory_path.to_string_lossy().to_string(),
             context_window: None,
             pricing: None,
+            mcp: None,
         };
         let resolved = ResolvedConfig {
             cfg,
