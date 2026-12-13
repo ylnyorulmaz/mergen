@@ -4,6 +4,7 @@ mod config;
 #[cfg(feature = "cron")]
 mod cron;
 mod delegate;
+mod evidence;
 mod gauge;
 #[cfg(feature = "mcp")]
 mod mcp;
@@ -11,6 +12,7 @@ mod memory;
 mod playbooks;
 mod skills;
 mod tools;
+mod verify;
 #[cfg(feature = "web")]
 mod web;
 mod worktree;
@@ -1177,6 +1179,8 @@ pub(crate) trait TurnObserver: Send {
     fn on_assistant_message(&mut self, content: &str);
     fn on_loop_breaker(&mut self, diagnostic: &str);
     fn on_telemetry(&mut self, summary: &str);
+    /// Reports a verification gate check (pass, retry or final failure).
+    fn on_verify(&mut self, _event: &verify::VerifyEvent) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1184,11 +1188,32 @@ pub(crate) enum TurnOutcome {
     Completed,
     LoopBreakerAborted,
     Cancelled,
+    /// The verification gate kept failing after `max_retries` fixes; the
+    /// final text ends with the last `[VERIFY_FAILED]` summary.
+    VerifyFailed,
 }
 
 struct CliTurnObserver;
 
 impl TurnObserver for CliTurnObserver {
+    fn on_verify(&mut self, event: &verify::VerifyEvent) {
+        if event.passed {
+            eprintln!("[verify] {} {}", event.hook, event.message);
+        } else if event.gave_up {
+            eprintln!(
+                "[verify] verify_failed after {} attempt(s): {}",
+                event.attempt, event.message
+            );
+        } else {
+            eprintln!(
+                "[verify] failed ({}/{}), asking the agent to fix it: {}",
+                event.attempt,
+                event.max_retries + 1,
+                event.message
+            );
+        }
+    }
+
     fn on_tool_start(&mut self, _call_id: &str, tool_name: &str, _arguments: &str) {
         eprintln!("[tool] {tool_name} ...");
     }
@@ -1324,6 +1349,28 @@ where
     result
 }
 
+/// Prompt + completion tokens the delegates of this context have used so far.
+fn delegate_tokens(ctx: &ToolContext<'_>) -> u64 {
+    ctx.delegate_usage
+        .as_deref()
+        .map(|u| u.prompt_tokens + u.completion_tokens)
+        .unwrap_or(0)
+}
+
+/// Appends a verification check to the evidence trail (it costs no tokens).
+fn record_verify_step(log: Option<&evidence::EvidenceLog>, check: &verify::Check) {
+    if let Some(log) = log {
+        let mut step = evidence::Step::new(
+            evidence::EvidenceKind::VerifyHook,
+            &check.hook,
+            &check.output,
+        );
+        step.exit_code = check.exit_code;
+        step.log_path = check.log_path.clone();
+        log.record(step);
+    }
+}
+
 /// Builds a `tool` message. With a gauge, its reading becomes the last line,
 /// so the cached prefix (system prompt and earlier messages) never changes.
 fn tool_message(
@@ -1381,6 +1428,13 @@ where
 
     let mut turn_telemetry = TurnTelemetry::default();
     let mut loop_breaker = LoopBreaker::default();
+    // The gate and the evidence trail live outside the model's context:
+    // neither ever touches the system prompt or earlier messages.
+    let gate = tool_ctx.verify;
+    let evidence = tool_ctx.evidence;
+    let mut gate_state = verify::GateState::default();
+    // Tokens of the latest LLM call, credited to the first step it caused.
+    let mut pending_tokens: u64;
 
     for _iter in 1..=opts.max_iterations {
         if is_cancelled(cancel_rx) {
@@ -1405,6 +1459,10 @@ where
 
         let (assistant_msg, usage) = chat_result?;
         turn_telemetry.record(usage.as_ref());
+        pending_tokens = usage
+            .as_ref()
+            .map(|u| u.prompt_tokens + u.completion_tokens)
+            .unwrap_or(0);
 
         let pending_calls = assistant_msg.tool_calls.clone().unwrap_or_default();
         messages.push(assistant_msg.clone());
@@ -1412,6 +1470,57 @@ where
         if pending_calls.is_empty() {
             let reply = assistant_msg.content.unwrap_or_default();
             observer.on_assistant_message(&reply);
+            if let Some(gate) = gate {
+                match gate.check(&mut gate_state, tool_ctx).await {
+                    verify::Verdict::Skipped => {}
+                    verify::Verdict::Passed(check) => {
+                        record_verify_step(evidence, &check);
+                        observer.on_verify(&verify::VerifyEvent {
+                            passed: true,
+                            attempt: gate_state.failures + 1,
+                            max_retries: gate.max_retries,
+                            gave_up: false,
+                            hook: check.hook,
+                            message: format!("passed in {:.1}s", check.duration.as_secs_f64()),
+                        });
+                    }
+                    verify::Verdict::Failed(check) => {
+                        gate_state.failures += 1;
+                        record_verify_step(evidence, &check);
+                        let gave_up = gate_state.failures > gate.max_retries;
+                        observer.on_verify(&verify::VerifyEvent {
+                            passed: false,
+                            attempt: gate_state.failures,
+                            max_retries: gate.max_retries,
+                            gave_up,
+                            hook: check.hook.clone(),
+                            message: check.feedback.clone(),
+                        });
+                        if gave_up {
+                            return Ok(TurnResult {
+                                outcome: TurnOutcome::VerifyFailed,
+                                final_text: format!(
+                                    "{}\n\nverify_failed after {} attempt(s): {}",
+                                    reply.trim_end(),
+                                    gate_state.failures,
+                                    check.feedback
+                                ),
+                                telemetry: turn_telemetry,
+                            });
+                        }
+                        // Appended like any user message, so the cached
+                        // prefix (system prompt and history) is untouched.
+                        messages.push(ChatMessage {
+                            role: "user".to_string(),
+                            content: Some(check.feedback),
+                            tool_calls: None,
+                            tool_call_id: None,
+                            name: None,
+                        });
+                        continue;
+                    }
+                }
+            }
             return Ok(TurnResult {
                 outcome: TurnOutcome::Completed,
                 final_text: reply,
@@ -1450,6 +1559,12 @@ where
             }
 
             observer.on_tool_start(&call.id, &call.function.name, &call.function.arguments);
+            if gate.is_some() {
+                gate_state
+                    .before_tool(&call.function.name, tool_ctx.cwd.as_path())
+                    .await;
+            }
+            let delegate_before = delegate_tokens(tool_ctx);
 
             let exec_opt = tokio::select! {
                 biased;
@@ -1472,6 +1587,18 @@ where
             };
 
             observer.on_tool_finish(&call.id, &call.function.name, &exec.output, exec.is_error);
+            if gate.is_some() && !exec.is_error {
+                gate_state.after_tool(
+                    &call.function.name,
+                    &call.function.arguments,
+                    tool_ctx.cwd.as_path(),
+                );
+            }
+            if let Some(log) = evidence {
+                let tokens = std::mem::take(&mut pending_tokens)
+                    + delegate_tokens(tool_ctx).saturating_sub(delegate_before);
+                evidence::record_tool_step(log, tool_ctx, &call, &exec, tokens).await;
+            }
             // Only calls that actually ran are reported, so a rejected or
             // failed write never shows up as a modified file.
             if !exec.is_error {
@@ -1544,6 +1671,10 @@ pub(crate) struct CliTurnEnv<'a> {
     pub(crate) mcp: &'a SessionMcp,
     /// The workspace's scheduled jobs (an empty placeholder without `cron`).
     pub(crate) cron: &'a SessionCron,
+    /// `[verify]`, when configured.
+    pub(crate) verify: Option<&'a verify::VerifyGate>,
+    /// The session's evidence trail, when `[evidence]` is on.
+    pub(crate) evidence: Option<&'a evidence::EvidenceLog>,
 }
 
 /// Runs one CLI turn and merges its delegate usage into the session totals.
@@ -1585,6 +1716,8 @@ where
             mcp: Some(env.mcp),
             cron: Some(env.cron),
             cron_job: None,
+            verify: env.verify,
+            evidence: env.evidence,
         };
         run_agent_turn(
             client,
@@ -1811,6 +1944,7 @@ async fn run_web_mode(host: &str, port: u16) -> Result<(), String> {
         files: tools::FileTracker::default(),
         mcp,
         cron: Arc::new(SessionCron::from_config(&resolved_for_cron.cfg, &base_cwd)),
+        evidence: evidence::EvidenceLog::from_config(&resolved_for_cron.cfg, &base_cwd, "web"),
     });
 
     // The scheduler shares the job store with the session: jobs added in the
@@ -1831,6 +1965,10 @@ async fn run_web_mode(host: &str, port: u16) -> Result<(), String> {
             state.cron.settings().tick_secs,
             state.cron.store_path().display()
         );
+    }
+
+    if let Some(log) = &state.evidence {
+        eprintln!("[evidence] recording to {}", log.path().display());
     }
 
     web::serve(state).await
@@ -1990,6 +2128,11 @@ async fn run() -> Result<(), String> {
     // MCP servers are only named here; each starts on first use.
     let mcp = SessionMcp::from_config(&resolved.cfg, &base_cwd);
     let cron = SessionCron::from_config(&resolved.cfg, &base_cwd);
+    let verify_gate = verify::VerifyGate::from_config(&resolved.cfg, &base_cwd);
+    let evidence_log = evidence::EvidenceLog::from_config(&resolved.cfg, &base_cwd, "session");
+    if let Some(log) = &evidence_log {
+        eprintln!("[evidence] recording to {}", log.path().display());
+    }
     let tools_schema = tools::session_tool_definitions(&mcp.server_names());
     let max_output_lines = resolved.cfg.max_output_lines.max(1);
     let max_output_chars = resolved.cfg.max_output_chars.max(256);
@@ -2037,6 +2180,8 @@ async fn run() -> Result<(), String> {
         file_tracker: &file_tracker,
         mcp: &mcp,
         cron: &cron,
+        verify: verify_gate.as_ref(),
+        evidence: evidence_log.as_ref(),
     };
 
     if let CliMode::OneShot(prompt) = mode {
@@ -2177,6 +2322,10 @@ async fn run() -> Result<(), String> {
                 eprintln!(
                     "[reset] conversation cleared, fixed system prompt rebuilt and telemetry zeroed."
                 );
+                // A new evidence run; the previous trace file is kept.
+                if let Some(log) = &evidence_log {
+                    eprintln!("[reset] evidence run {}", log.rotate("session"));
+                }
             }
             "/skills" => {
                 let counts = memory_store.get_skill_usage_counts().unwrap_or_default();
@@ -2666,6 +2815,8 @@ mod tests {
             pricing: None,
             mcp: None,
             cron: None,
+            verify: None,
+            evidence: None,
         };
         std::env::set_var("MERGEN_TEST_KEY", "test-key");
 
@@ -2804,6 +2955,8 @@ mod tests {
             pricing: None,
             mcp: None,
             cron: None,
+            verify: None,
+            evidence: None,
         }
     }
 
@@ -2825,6 +2978,8 @@ mod tests {
             pricing: None,
             mcp: None,
             cron: None,
+            verify: None,
+            evidence: None,
         };
         let mut client = LlmClient::from_config(&cfg, true).expect("client");
         client.retry = RetryPolicy {
@@ -3106,6 +3261,8 @@ mod tests {
             file_tracker: &tools::FileTracker::default(),
             mcp: &SessionMcp::from_config(&plain_config(), Path::new(".")),
             cron: &SessionCron::from_config(&plain_config(), Path::new(".")),
+            verify: None,
+            evidence: None,
         };
         let mut messages = vec![system_chat_message("fixed prefix".to_string())];
         let mut cwd = root.clone();
@@ -3263,6 +3420,8 @@ mod tests {
             file_tracker: &tracker,
             mcp: &SessionMcp::from_config(&plain_config(), Path::new(".")),
             cron: &SessionCron::from_config(&plain_config(), Path::new(".")),
+            verify: None,
+            evidence: None,
         };
         let mut messages = vec![system_chat_message(prefix.clone())];
         let mut cwd = root.clone();
@@ -3454,6 +3613,611 @@ mod tests {
         assert_eq!(with.as_bytes(), build(&servers).as_bytes());
     }
 
+    // ---------------- verification gate & evidence ----------------
+
+    fn gate_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("mergen_gate_{tag}_{nanos}"));
+        std::fs::create_dir_all(root.join("skills")).unwrap();
+        root
+    }
+
+    fn git_in(root: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "git {args:?}: {status:?}");
+    }
+
+    fn git_repo(tag: &str) -> PathBuf {
+        let root = gate_root(tag);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "skills/\n").unwrap();
+        git_in(&root, &["init", "-q"]);
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "init"]);
+        root
+    }
+
+    fn gate(
+        command: Option<&str>,
+        max_retries: u32,
+        allowed: &[&str],
+        root: &Path,
+    ) -> verify::VerifyGate {
+        let mut cfg = plain_config();
+        cfg.verify = Some(config::VerifyConfig {
+            command: command.map(str::to_string),
+            timeout_secs: Some(20),
+            max_retries: Some(max_retries),
+            allowed_paths: (!allowed.is_empty())
+                .then(|| allowed.iter().map(|p| p.to_string()).collect()),
+        });
+        verify::VerifyGate::from_config(&cfg, root).expect("gate configured")
+    }
+
+    #[derive(Default)]
+    struct GateObserver {
+        events: Vec<verify::VerifyEvent>,
+    }
+
+    impl TurnObserver for GateObserver {
+        fn on_tool_start(&mut self, _: &str, _: &str, _: &str) {}
+        fn on_tool_finish(&mut self, _: &str, _: &str, _: &str, _: bool) {}
+        fn on_assistant_message(&mut self, _: &str) {}
+        fn on_loop_breaker(&mut self, _: &str) {}
+        fn on_telemetry(&mut self, _: &str) {}
+        fn on_verify(&mut self, event: &verify::VerifyEvent) {
+            self.events.push(event.clone());
+        }
+    }
+
+    struct GateRun {
+        outcome: Result<TurnOutcome, String>,
+        requests: Vec<Vec<ChatMessage>>,
+        messages: Vec<ChatMessage>,
+        events: Vec<verify::VerifyEvent>,
+        telemetry: SessionTelemetry,
+        prefix: String,
+    }
+
+    fn recording(replies: Vec<(ChatMessage, Option<Usage>)>) -> RecordingBackend {
+        RecordingBackend {
+            replies: std::sync::Mutex::new(replies.into()),
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn run_gate_turn(
+        root: &Path,
+        gate: Option<&verify::VerifyGate>,
+        evidence: Option<&evidence::EvidenceLog>,
+        replies: Vec<(ChatMessage, Option<Usage>)>,
+        delegate_backend: Arc<dyn ChatBackend + Send + Sync>,
+    ) -> GateRun {
+        let prefix = build_fixed_system_prompt(
+            &root.join("SOUL.md"),
+            &root.join("MEMORY.md"),
+            &root.join("skills"),
+            root,
+            None,
+            &[],
+        );
+        let backend = recording(replies);
+        let store = MemoryStore::open_in_memory().unwrap();
+        let schema = tools::session_tool_definitions(&[]);
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let config = plain_config();
+        let tracker = tools::FileTracker::default();
+        let mcp = SessionMcp::from_config(&config, root);
+        let cron = SessionCron::from_config(&config, root);
+        let env = CliTurnEnv {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            workspace_root: root,
+            home_dir: None,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            max_iterations: 10,
+            tools_schema: &schema,
+            delegate_backend: &delegate_backend,
+            session_id: "gate-test",
+            config: &config,
+            file_tracker: &tracker,
+            mcp: &mcp,
+            cron: &cron,
+            verify: gate,
+            evidence,
+        };
+        let mut messages = vec![system_chat_message(prefix.clone())];
+        let mut cwd = root.to_path_buf();
+        let mut telemetry = SessionTelemetry::default();
+        let mut observer = GateObserver::default();
+        let outcome = run_cli_turn(
+            &backend,
+            &env,
+            &mut messages,
+            &mut cwd,
+            "do the task",
+            &mut telemetry,
+            &mut observer,
+        )
+        .await;
+        let requests = backend.requests.lock().unwrap().clone();
+        GateRun {
+            outcome,
+            requests,
+            messages,
+            events: observer.events,
+            telemetry,
+            prefix,
+        }
+    }
+
+    fn no_delegate() -> Arc<dyn ChatBackend + Send + Sync> {
+        Arc::new(QueueBackend::new(vec![]))
+    }
+
+    fn call(name: &str, args: &str) -> ChatMessage {
+        assistant_reply("", Some((name, args)))
+    }
+
+    fn feedback_messages(messages: &[ChatMessage]) -> Vec<String> {
+        messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.content.clone())
+            .filter(|c| c.starts_with("[VERIFY_FAILED]"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_gate_never_runs_on_chat_or_read_only_turns() {
+        let root = git_repo("readonly");
+        let gate = gate(Some("touch verify_ran"), 2, &[], &root);
+        // Pure chat.
+        let run = run_gate_turn(
+            &root,
+            Some(&gate),
+            None,
+            vec![(assistant_reply("hi", None), usage(10, 2))],
+            no_delegate(),
+        )
+        .await;
+        assert_eq!(run.outcome, Ok(TurnOutcome::Completed));
+        assert_eq!(run.requests.len(), 1);
+        // Read-only tools, a shell command included (porcelain unchanged).
+        let run = run_gate_turn(
+            &root,
+            Some(&gate),
+            None,
+            vec![
+                (call("read_file", r#"{"path":"src/lib.rs"}"#), usage(10, 2)),
+                (
+                    call("bash_exec", r#"{"command":"git log --oneline | head -1"}"#),
+                    usage(10, 2),
+                ),
+                (assistant_reply("read it", None), usage(10, 2)),
+            ],
+            no_delegate(),
+        )
+        .await;
+        assert_eq!(run.outcome, Ok(TurnOutcome::Completed));
+        assert_eq!(run.requests.len(), 3, "no extra LLM call");
+        assert!(run.events.is_empty(), "{:?}", run.events);
+        assert!(!root.join("verify_ran").exists(), "the command never ran");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_passing_check_adds_no_llm_call_and_no_message() {
+        let root = gate_root("pass");
+        let gate = gate(Some("test -f app.txt && touch verified"), 2, &[], &root);
+        let run = run_gate_turn(
+            &root,
+            Some(&gate),
+            None,
+            vec![
+                (
+                    call("write_file", r#"{"path":"app.txt","content":"v1\n"}"#),
+                    usage(100, 10),
+                ),
+                (assistant_reply("written", None), usage(120, 5)),
+            ],
+            no_delegate(),
+        )
+        .await;
+        assert_eq!(run.outcome, Ok(TurnOutcome::Completed));
+        assert!(root.join("verified").exists(), "the hook ran");
+        assert_eq!(run.requests.len(), 2, "zero extra turns");
+        assert_eq!(run.telemetry.llm_turns, 2);
+        assert_eq!(
+            run.telemetry.prompt_tokens + run.telemetry.completion_tokens,
+            235
+        );
+        assert!(feedback_messages(&run.messages).is_empty());
+        assert_eq!(run.messages.last().unwrap().role, "assistant");
+        assert_eq!(run.events.len(), 1);
+        assert!(run.events[0].passed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    const FLAKY: &str = "grep -q fixed app.txt || { echo 'error[E0425]: cannot find value `x` in this scope'; echo '  --> src/lib.rs:2:5'; for i in $(seq 1 300); do echo \"noise line $i\"; done; exit 101; }";
+
+    #[tokio::test]
+    async fn a_failed_check_feeds_back_a_compact_summary_and_the_agent_fixes_it() {
+        let root = gate_root("fix");
+        let gate = gate(Some(FLAKY), 2, &[], &root);
+        let run = run_gate_turn(
+            &root,
+            Some(&gate),
+            None,
+            vec![
+                (
+                    call("write_file", r#"{"path":"app.txt","content":"broken\n"}"#),
+                    usage(100, 10),
+                ),
+                (assistant_reply("done", None), usage(110, 5)),
+                (
+                    call("write_file", r#"{"path":"app.txt","content":"fixed\n"}"#),
+                    usage(150, 10),
+                ),
+                (assistant_reply("fixed it", None), usage(160, 5)),
+            ],
+            no_delegate(),
+        )
+        .await;
+        assert_eq!(run.outcome, Ok(TurnOutcome::Completed));
+        assert_eq!(run.requests.len(), 4);
+        let feedback = feedback_messages(&run.messages);
+        assert_eq!(feedback.len(), 1);
+        let msg = &feedback[0];
+        let expected_start = format!(
+            "[VERIFY_FAILED] {FLAKY} exited with 101. Errors: error[E0425]: cannot find value `x` in this scope | --> src/lib.rs:2:5. Full log: .mergen/logs/verify-"
+        );
+        assert!(msg.starts_with(&expected_start), "{msg}");
+        assert!(msg.ends_with(". Fix and retry."), "{msg}");
+        let errors = msg.split(" Errors: ").nth(1).unwrap();
+        assert!(
+            !errors.contains("noise line"),
+            "only error lines reach the model: {msg}"
+        );
+        let summary_len = msg.len() - FLAKY.len();
+        assert!(
+            summary_len < 260,
+            "compact: {summary_len} bytes besides the command"
+        );
+        let log = msg
+            .split("Full log: ")
+            .nth(1)
+            .unwrap()
+            .split(". Fix")
+            .next()
+            .unwrap();
+        let full = std::fs::read_to_string(root.join(log)).unwrap();
+        assert!(full.contains("noise line 300"), "full output kept on disk");
+        assert_eq!(run.events.len(), 2);
+        assert!(!run.events[0].passed && !run.events[0].gave_up);
+        assert_eq!(run.events[0].attempt, 1);
+        assert!(run.events[1].passed);
+        assert_eq!(run.events[1].attempt, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_retry_lock_stops_at_max_retries_with_verify_failed() {
+        for max_retries in [0_u32, 2] {
+            let root = gate_root("retries");
+            let gate = gate(
+                Some("echo 'error: still broken' >&2; exit 2"),
+                max_retries,
+                &[],
+                &root,
+            );
+            let mut replies = vec![(
+                call("write_file", r#"{"path":"app.txt","content":"x\n"}"#),
+                usage(10, 1),
+            )];
+            for i in 0..6 {
+                replies.push((assistant_reply(&format!("done {i}"), None), usage(10, 1)));
+            }
+            let run = run_gate_turn(&root, Some(&gate), None, replies, no_delegate()).await;
+            assert_eq!(
+                run.outcome,
+                Ok(TurnOutcome::VerifyFailed),
+                "max_retries={max_retries}"
+            );
+            let checks = max_retries as usize + 1;
+            assert_eq!(run.events.len(), checks);
+            assert_eq!(feedback_messages(&run.messages).len(), max_retries as usize);
+            // One call for the write, then one per check: no runaway loop.
+            assert_eq!(run.requests.len(), 1 + checks);
+            let last = run.events.last().unwrap();
+            assert!(last.gave_up && !last.passed);
+            assert!(
+                last.message
+                    .contains("exited with 2. Errors: error: still broken"),
+                "{}",
+                last.message
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_scope_hook_rejects_files_outside_allowed_paths() {
+        let root = git_repo("scope");
+        let gate = gate(None, 2, &["src/"], &root);
+        let run = run_gate_turn(
+            &root,
+            Some(&gate),
+            None,
+            vec![
+                (
+                    call(
+                        "write_file",
+                        r#"{"path":"src/lib.rs","content":"pub fn b() {}\n"}"#,
+                    ),
+                    usage(10, 1),
+                ),
+                (
+                    call("bash_exec", r#"{"command":"echo note > notes.txt"}"#),
+                    usage(10, 1),
+                ),
+                (assistant_reply("done", None), usage(10, 1)),
+                (
+                    call("bash_exec", r#"{"command":"rm notes.txt"}"#),
+                    usage(10, 1),
+                ),
+                (assistant_reply("reverted", None), usage(10, 1)),
+            ],
+            no_delegate(),
+        )
+        .await;
+        assert_eq!(run.outcome, Ok(TurnOutcome::Completed));
+        let feedback = feedback_messages(&run.messages);
+        assert_eq!(
+            feedback,
+            vec!["[VERIFY_FAILED] out-of-scope file modified: notes.txt (allowed: src/). Revert those changes and retry.".to_string()]
+        );
+        assert!(run.events[1].passed);
+
+        // A file tool writing outside the scope is caught without git too.
+        let plain = gate_root("scope_plain");
+        let gate = gate_for_plain(&plain);
+        let run = run_gate_turn(
+            &plain,
+            Some(&gate),
+            None,
+            vec![
+                (
+                    call("write_file", r#"{"path":"README.md","content":"x\n"}"#),
+                    usage(10, 1),
+                ),
+                (assistant_reply("done", None), usage(10, 1)),
+            ],
+            no_delegate(),
+        )
+        .await;
+        assert_eq!(run.outcome, Ok(TurnOutcome::VerifyFailed));
+        assert!(run.events[0]
+            .message
+            .contains("out-of-scope file modified: README.md"));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    fn gate_for_plain(root: &Path) -> verify::VerifyGate {
+        gate(None, 0, &["src/"], root)
+    }
+
+    #[tokio::test]
+    async fn delegates_are_verified_too() {
+        let root = gate_root("delegate");
+        let gate = gate(Some(FLAKY), 2, &[], &root);
+        let child = Arc::new(recording(vec![
+            (
+                call("write_file", r#"{"path":"app.txt","content":"broken\n"}"#),
+                usage(10, 1),
+            ),
+            (assistant_reply("child done", None), usage(10, 1)),
+            (
+                call("write_file", r#"{"path":"app.txt","content":"fixed\n"}"#),
+                usage(10, 1),
+            ),
+            (assistant_reply("child fixed", None), usage(10, 1)),
+        ]));
+        let child_backend: Arc<dyn ChatBackend + Send + Sync> = child.clone();
+        let run = run_gate_turn(
+            &root,
+            Some(&gate),
+            None,
+            vec![
+                (
+                    call(
+                        "delegate",
+                        r#"{"task":"write app.txt","mode":"edit","max_turns":8}"#,
+                    ),
+                    usage(10, 1),
+                ),
+                (assistant_reply("parent done", None), usage(10, 1)),
+            ],
+            child_backend,
+        )
+        .await;
+        assert_eq!(run.outcome, Ok(TurnOutcome::Completed));
+        let child_requests = child.requests.lock().unwrap().clone();
+        assert_eq!(child_requests.len(), 4);
+        assert!(
+            feedback_messages(child_requests.last().unwrap()).len() == 1,
+            "the sub-agent got the feedback"
+        );
+        // The parent's own check passes on the fixed file.
+        assert_eq!(run.events.len(), 1);
+        assert!(run.events[0].passed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn evidence_records_every_step_outside_the_context_and_the_prefix_holds() {
+        let root = gate_root("evidence");
+        let gate = gate(Some(FLAKY), 2, &[], &root);
+        let log = evidence::EvidenceLog::new(
+            root.join(".mergen/traces"),
+            evidence::new_run_id("session"),
+        );
+        let run = run_gate_turn(
+            &root,
+            Some(&gate),
+            Some(&log),
+            vec![
+                (
+                    call("write_file", r#"{"path":"app.txt","content":"broken\n"}"#),
+                    usage(1_000, 20),
+                ),
+                (assistant_reply("done", None), usage(1_100, 5)),
+                (
+                    call("bash_exec", r#"{"command":"echo fixed > app.txt"}"#),
+                    usage(1_200, 30),
+                ),
+                (assistant_reply("fixed", None), usage(1_300, 5)),
+            ],
+            no_delegate(),
+        )
+        .await;
+        assert_eq!(run.outcome, Ok(TurnOutcome::Completed));
+
+        // The prefix never changes and every request extends the previous one.
+        assert_eq!(run.requests.len(), 4);
+        for (i, request) in run.requests.iter().enumerate() {
+            assert_eq!(
+                request[0].content.as_deref().unwrap().as_bytes(),
+                run.prefix.as_bytes(),
+                "call {i}"
+            );
+            if i > 0 {
+                let before = serialized(&run.requests[i - 1]);
+                assert_eq!(
+                    &serialized(request)[..before.len()],
+                    &before[..],
+                    "call {i}"
+                );
+            }
+            let text = serialized(request).join("");
+            assert!(
+                !text.contains(&log.run_id()),
+                "evidence never enters the context"
+            );
+        }
+
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let records: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let kinds: Vec<&str> = records
+            .iter()
+            .map(|r| r["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["file_edit", "verify_hook", "tool_call", "verify_hook"]
+        );
+        let steps: Vec<u64> = records
+            .iter()
+            .map(|r| r["step"].as_u64().unwrap())
+            .collect();
+        assert_eq!(steps, [1, 2, 3, 4]);
+        assert!(records.iter().all(|r| r["run_id"] == log.run_id().as_str()));
+        // Tokens of the call that asked for the step; the gate costs none.
+        assert_eq!(records[0]["tokens_used"], 1_020);
+        assert_eq!(records[1]["tokens_used"], 0);
+        assert_eq!(records[2]["tokens_used"], 1_230);
+        assert_eq!(records[0]["command_or_tool"], "write_file app.txt");
+        assert_eq!(records[0]["diff_stat"], Value::Null, "not a git repository");
+        assert_eq!(records[1]["exit_code"], 101);
+        assert!(records[1]["log_path"]
+            .as_str()
+            .unwrap()
+            .starts_with(".mergen/logs/verify-"));
+        assert_eq!(
+            records[2]["command_or_tool"],
+            "bash_exec: echo fixed > app.txt"
+        );
+        assert_eq!(records[2]["exit_code"], 0);
+        assert_eq!(records[3]["exit_code"], 0);
+        // The hash is the FNV-1a of the tool output, before the gauge line.
+        let tool_output = run
+            .messages
+            .iter()
+            .find(|m| m.role == "tool")
+            .unwrap()
+            .content
+            .clone()
+            .unwrap();
+        let raw = tool_output.rsplit_once('\n').unwrap().0;
+        assert_eq!(
+            records[0]["output_hash"],
+            evidence::fnv1a64_hex(raw.as_bytes()).as_str()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn file_edits_carry_a_git_diff_stat() {
+        let root = git_repo("diffstat");
+        let log = evidence::EvidenceLog::new(
+            root.join(".mergen/traces"),
+            evidence::new_run_id("session"),
+        );
+        let run = run_gate_turn(
+            &root,
+            None,
+            Some(&log),
+            vec![
+                (
+                    call(
+                        "write_file",
+                        r#"{"path":"src/lib.rs","content":"pub fn a() {}\npub fn b() {}\n"}"#,
+                    ),
+                    usage(10, 1),
+                ),
+                (
+                    call("write_file", r#"{"path":"src/new.rs","content":"x\n"}"#),
+                    usage(10, 1),
+                ),
+                (assistant_reply("done", None), usage(10, 1)),
+            ],
+            no_delegate(),
+        )
+        .await;
+        assert_eq!(run.outcome, Ok(TurnOutcome::Completed));
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let records: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(records[0]["diff_stat"], "src/lib.rs +1 -0");
+        assert_eq!(records[1]["diff_stat"], "src/new.rs (untracked)");
+        // The trail stays out of `git status`.
+        let status = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&status.stdout).contains(".mergen"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_cron_prompt_line_is_static_and_present_exactly_with_the_feature() {
         let missing = std::env::temp_dir().join("mergen_no_such_soul_dir_cron");
@@ -3575,6 +4339,8 @@ mod tests {
             file_tracker: &tracker,
             mcp: &mcp,
             cron: &cron,
+            verify: None,
+            evidence: None,
         };
         let mut messages = vec![system_chat_message(prefix.clone())];
         let mut cwd = root.clone();
@@ -3698,6 +4464,8 @@ mod tests {
             file_tracker: &tracker,
             mcp: &mcp,
             cron: &SessionCron::from_config(&config, &root),
+            verify: None,
+            evidence: None,
         };
         let mut messages = vec![system_chat_message(prefix.clone())];
         let mut cwd = root.clone();

@@ -79,6 +79,10 @@ struct SessionState {
     /// Scheduled jobs of this session's workspace (`.mergen/cron.json`).
     /// They persist across `/reset`; a scheduler runs them.
     cron: crate::SessionCron,
+    /// `[verify]` for this session's workspace.
+    verify: Option<crate::verify::VerifyGate>,
+    /// The session's evidence trail; `/reset` starts a new run.
+    evidence: Option<crate::evidence::EvidenceLog>,
 }
 
 struct PromptJob {
@@ -286,6 +290,8 @@ fn handle_session_new(
     let session_id = generate_session_id();
     let mcp = crate::SessionMcp::from_config(&runtime.resolved.cfg, &cwd);
     let cron = crate::SessionCron::from_config(&runtime.resolved.cfg, &cwd);
+    let verify = crate::verify::VerifyGate::from_config(&runtime.resolved.cfg, &cwd);
+    let evidence = crate::evidence::EvidenceLog::from_config(&runtime.resolved.cfg, &cwd, "acp");
     let system_prompt = build_fixed_system_prompt(
         &runtime.resolved.soul_path,
         &runtime.resolved.memory_path,
@@ -305,6 +311,8 @@ fn handle_session_new(
         files: crate::tools::FileTracker::default(),
         mcp,
         cron,
+        verify,
+        evidence,
     };
 
     let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<PromptJob>();
@@ -529,10 +537,14 @@ async fn process_prompt_job(
             session.telemetry.reset();
             session.files.clear();
             session.mcp.shutdown_all().await;
-            let _ = out_tx.send(agent_message_chunk(
-                &session.id,
-                "Conversation cleared, fixed system prompt rebuilt and telemetry zeroed.",
-            ));
+            let mut note =
+                "Conversation cleared, fixed system prompt rebuilt and telemetry zeroed."
+                    .to_string();
+            // A new evidence run; the previous trace file is kept.
+            if let Some(log) = &session.evidence {
+                note.push_str(&format!(" Evidence run: {}.", log.rotate("acp")));
+            }
+            let _ = out_tx.send(agent_message_chunk(&session.id, &note));
             let _ = out_tx.send(jsonrpc_result(
                 job.request_id,
                 json!({ "stopReason": "end_turn" }),
@@ -621,6 +633,8 @@ async fn run_prompt_with_engine(
         mcp: Some(&session.mcp),
         cron: Some(&session.cron),
         cron_job: None,
+        verify: session.verify.as_ref(),
+        evidence: session.evidence.as_ref(),
     };
 
     let mut observer = AcpTurnObserver::new(session.id.clone(), out_tx.clone());
@@ -653,7 +667,9 @@ async fn run_prompt_with_engine(
                 json!({ "stopReason": "cancelled" }),
             ));
         }
-        Ok(TurnOutcome::Completed | TurnOutcome::LoopBreakerAborted) => {
+        Ok(
+            TurnOutcome::Completed | TurnOutcome::LoopBreakerAborted | TurnOutcome::VerifyFailed,
+        ) => {
             observer.flush_pending();
             let _ = out_tx.send(jsonrpc_result(
                 request_id,
@@ -754,6 +770,25 @@ impl TurnObserver for AcpTurnObserver {
 
     fn on_loop_breaker(&mut self, diagnostic: &str) {
         self.pending_message = Some(diagnostic.to_string());
+    }
+
+    /// A pass or a final failure is appended to the answer; a failure that
+    /// is fed back to the agent is not (the agent's next answer follows).
+    fn on_verify(&mut self, event: &crate::verify::VerifyEvent) {
+        let line = if event.passed {
+            format!("[verify] {} {}", event.hook, event.message)
+        } else if event.gave_up {
+            format!(
+                "[verify] verify_failed after {} attempt(s): {}",
+                event.attempt, event.message
+            )
+        } else {
+            return;
+        };
+        self.pending_message = Some(match self.pending_message.take() {
+            Some(text) if !text.trim().is_empty() => format!("{text}\n\n{line}"),
+            _ => line,
+        });
     }
 
     fn on_telemetry(&mut self, summary: &str) {
@@ -1047,6 +1082,8 @@ mod tests {
             pricing: None,
             mcp: None,
             cron: None,
+            verify: None,
+            evidence: None,
         };
         let resolved = ResolvedConfig {
             cfg,
@@ -1801,6 +1838,8 @@ mod tests {
             pricing: None,
             mcp: None,
             cron: None,
+            verify: None,
+            evidence: None,
         };
         let resolved = ResolvedConfig {
             cfg,

@@ -73,6 +73,8 @@ mergen/
     ├── gauge.rs             # FuelGauge telemetry line appended to tool results
     ├── mcp.rs               # (--features mcp) stdio JSON-RPC MCP client: lazy spawn, env isolation, timeouts
     ├── cron.rs              # (--features cron) persistent jobs in .mergen/cron.json, scheduler, webhook
+    ├── verify.rs            # Verification gate: scope + command hooks on turns that changed files
+    ├── evidence.rs          # Append-only JSONL evidence trail (FNV-1a hashes, previews, log links)
     └── worktree.rs          # Optional Git worktree manager (sanitized mergen/* branches, summaries, safe cleanup)
 ```
 
@@ -266,6 +268,64 @@ default_timeout_secs = 120
 ```
 
 The web settings editor masks `notify_webhook` like an API key, and saving the masked text keeps the stored URL. `/reset` clears the conversation and the telemetry but never the jobs: remove them with `cron_remove`. The `[cron]` table is parsed and preserved by every build; a binary without `--features cron` prints one warning and ignores it.
+
+## Verification Gate & Evidence Trail (v0.11)
+
+Both are part of every build (no feature flag, no crate) and do nothing until configured.
+
+### Verification gate (`[verify]`)
+
+```toml
+[verify]
+command = "cargo check"        # must exit 0
+timeout_secs = 60
+max_retries = 2
+# allowed_paths = ["src/", "tests/"]   # optional scope, relative to the repository root
+```
+
+When the agent ends a turn that **changed files**, Mergen checks the work itself before the turn counts as done. A turn changed files when one of these happened:
+- a successful `write_file` or `edit_file`;
+- an edit-mode `delegate`;
+- a new entry in `git status --porcelain`.
+
+Chat turns and read-only turns never trigger the gate. They spawn no process and add no latency and no tokens. The porcelain snapshot is only taken before a tool that can change files without Mergen knowing which ones (`bash_exec`, `delegate`, `mcp_call`).
+
+1. **Scope hook.** With `allowed_paths`, every changed file must sit under one of the prefixes (or match an exact file such as `Cargo.toml`). Otherwise the check fails:
+   `[VERIFY_FAILED] out-of-scope file modified: notes.txt (allowed: src/). Revert those changes and retry.`
+2. **Command hook.** `command` runs like `bash_exec`: in the agent's cwd, with API keys and the web token scrubbed from its environment, under `timeout_secs`.
+   - **Exit 0:** the turn ends normally. Nothing is added to the conversation and the model is not called again, so a pass costs **0 tokens**.
+   - **Non-zero exit:** the full output goes to `.mergen/logs/verify-….log`. The model gets one short user message built from the error lines (with `-->` locations), or the last 15 lines when no error line is recognised, capped at about 100 tokens:
+     `[VERIFY_FAILED] cargo check exited with 101. Errors: error[E0425]: cannot find value `x` in this scope | --> src/lib.rs:2:5. Full log: .mergen/logs/verify-….log. Fix and retry.`
+
+**Retry lock.** After `max_retries` fed-back failures, the next failure ends the turn as `verify_failed`. The CLI, the web UI and ACP report this with the last summary; a cron run records it as its status. One write plus `max_retries + 1` checks is the most a turn can spend on the gate.
+
+**Delegates and cron.** An edit-mode `delegate` runs the gate inside its own loop, so the sub-agent fixes its own breakage before reporting back; the parent then checks again. Cron jobs that change files are verified the same way.
+
+**Settings.** The gate is read per turn in the web UI, so a `[verify]` change saved in Settings applies to the next message. The CLI and ACP read it at startup. The feedback is appended like any user message, so the cached prefix never changes.
+
+### Evidence trail (`[evidence]`)
+
+```toml
+[evidence]
+enabled = true                 # on whenever the table exists, unless false
+dir = ".mergen/traces"
+```
+
+Every session (CLI, web, ACP) and every cron run writes one append-only file, `<dir>/<run_id>.jsonl`. Each step is one JSON line, flushed immediately:
+
+| Field | Meaning |
+|---|---|
+| `run_id`, `step`, `timestamp_ms` | Which run, which step (1, 2, …), when |
+| `kind` | `tool_call`, `file_edit`, `verify_hook`, `delegate_exit` or `cron_run` |
+| `command_or_tool` | `bash_exec: cargo test`, `edit_file src/lib.rs`, `delegate (edit)`, `cargo check`; sub-agent steps are prefixed `delegate/` |
+| `exit_code` | From the AXI status line (`exit=…`) or the verify command |
+| `diff_stat` | For file edits: `src/lib.rs +3 -1` from `git diff --numstat`, or `(untracked)` |
+| `output_hash` | 64-bit FNV-1a of the raw output, in hex. Deterministic, implemented in-tree |
+| `output_preview` | The first and last 200 characters |
+| `log_path` | The `.mergen/logs/…` file the AXI envelope or the gate already wrote. Logs are linked, never copied |
+| `tokens_used` | Prompt + completion tokens of the LLM call that requested the step (plus the sub-agent's usage for `delegate_exit`); 0 for verify hooks |
+
+The trail lives entirely outside the model's context. It never enters the system prompt or the message history, so it costs no tokens and the prompt cache is untouched. `/reset` starts a new `run_id` (and file) and keeps the old file as an audit record. Files inside `.mergen/` are git-ignored automatically.
 
 ## Git Worktree Isolation Workflow (v0.4)
 
