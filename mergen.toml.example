@@ -51,3 +51,22 @@ max_output_lines = 40
 # default_max_turns = 6
 # default_timeout_secs = 120
 # notify_webhook = "https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>"
+
+# Verification gate. When a turn changed files (write_file/edit_file, or a
+# new `git status --porcelain` entry) and the agent says it is done, Mergen
+# runs `command` itself. Exit 0 costs no tokens; a failure is fed back as a
+# short `[VERIFY_FAILED] ...` summary (full log in .mergen/logs/) up to
+# `max_retries` times, then the turn ends as `verify_failed`. With
+# `allowed_paths`, changes outside those prefixes are rejected first.
+# [verify]
+# command = "cargo check"
+# timeout_secs = 60
+# max_retries = 2
+# allowed_paths = ["src/", "tests/"]
+
+# Evidence trail: one append-only JSONL file per session or cron run under
+# `dir` (tool calls, file edits, verify hooks, delegate exits). It never
+# enters the model's context. /reset starts a new file and keeps the old one.
+# [evidence]
+# enabled = true
+# dir = ".mergen/traces"

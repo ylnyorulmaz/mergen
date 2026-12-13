@@ -641,6 +641,19 @@ async function send(text) {
         clearStatus();
         addSystem("loop breaker: " + (obj.text || ""), true);
         break;
+      case "verify":
+        /* Verification gate: a pass, a retry fed back to the agent, or the
+           final verify_failed. Rendered as text, like every system line. */
+        addSystem(
+          obj.passed
+            ? "verify passed: " + (obj.hook || "") + " " + (obj.message || "")
+            : (obj.gave_up
+                ? "verify_failed after " + obj.attempt + " attempt(s): "
+                : "verify failed (" + obj.attempt + "/" + ((obj.max_retries || 0) + 1) + "), agent is fixing: ")
+              + (obj.message || ""),
+          !obj.passed
+        );
+        break;
       case "message":
         clearStatus();
         addAssistant(asText(obj, ""));

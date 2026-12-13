@@ -57,6 +57,43 @@ pub(crate) struct Config {
     /// only a binary built with `--features cron` runs jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cron: Option<CronConfig>,
+    /// Verification gate (`[verify]`): a command, and optionally a path
+    /// scope, checked when the agent finishes a turn that changed files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verify: Option<VerifyConfig>,
+    /// Append-only JSONL evidence trail (`[evidence]`), kept out of the
+    /// model's context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) evidence: Option<EvidenceConfig>,
+}
+
+/// The `[verify]` table; every field is optional.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub(crate) struct VerifyConfig {
+    /// Shell command that must exit 0 (e.g. `cargo check`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) command: Option<String>,
+    /// Wall-clock limit of the command (default 60 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) timeout_secs: Option<u64>,
+    /// Failed checks fed back to the model before the turn stops with
+    /// `verify_failed` (default 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_retries: Option<u32>,
+    /// Path prefixes a turn may modify, relative to the repository root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) allowed_paths: Option<Vec<String>>,
+}
+
+/// The `[evidence]` table; every field is optional.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub(crate) struct EvidenceConfig {
+    /// On when the table exists, unless set to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) enabled: Option<bool>,
+    /// Trace directory, relative to the workspace (default `.mergen/traces`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dir: Option<String>,
 }
 
 /// The `[cron]` table; every field is optional.
@@ -593,6 +630,8 @@ pub(crate) fn discover_and_load_config() -> Result<ResolvedConfig, String> {
             pricing: None,
             mcp: None,
             cron: None,
+            verify: None,
+            evidence: None,
         };
         return Ok(ResolvedConfig {
             db_path: resolve_path_relative_to(&base_dir, &cfg.db_path),
@@ -730,6 +769,8 @@ mod tests {
             pricing: None,
             mcp: None,
             cron: None,
+            verify: None,
+            evidence: None,
         };
 
         std::env::set_var("MERGEN_SUBAGENT_MODEL", "anthropic/claude-haiku");
@@ -770,6 +811,12 @@ mod tests {
                     "default_max_turns =",
                     "default_timeout_secs =",
                     "notify_webhook =",
+                    "[verify]",
+                    "max_retries =",
+                    "allowed_paths =",
+                    "[evidence]",
+                    "enabled =",
+                    "dir =",
                 ] {
                     if let Some(rest) = line.strip_prefix("# ") {
                         if rest.starts_with(key) {
@@ -826,12 +873,29 @@ mod tests {
             .is_some_and(|url| url.starts_with("https://api.telegram.org/bot")));
         assert_eq!(reparsed.cron, cfg.cron);
 
+        // `[verify]` and `[evidence]` too.
+        let verify = cfg.verify.as_ref().expect("verify table");
+        assert_eq!(verify.command.as_deref(), Some("cargo check"));
+        assert_eq!(verify.timeout_secs, Some(60));
+        assert_eq!(verify.max_retries, Some(2));
+        assert_eq!(
+            verify.allowed_paths.as_deref(),
+            Some(&["src/".to_string(), "tests/".to_string()][..])
+        );
+        assert_eq!(reparsed.verify, cfg.verify);
+        let evidence = cfg.evidence.as_ref().expect("evidence table");
+        assert_eq!(evidence.enabled, Some(true));
+        assert_eq!(evidence.dir.as_deref(), Some(".mergen/traces"));
+        assert_eq!(reparsed.evidence, cfg.evidence);
+
         let plain: Config = toml::from_str(example).unwrap();
         assert!(plain.pricing.is_none());
         assert_eq!(plain.context_window, None);
         assert!(!toml::to_string_pretty(&plain).unwrap().contains("pricing"));
         assert!(plain.mcp.is_none());
         assert!(plain.cron.is_none());
+        assert!(plain.verify.is_none());
+        assert!(plain.evidence.is_none());
         assert!(!toml::to_string_pretty(&plain).unwrap().contains("mcp"));
     }
 }

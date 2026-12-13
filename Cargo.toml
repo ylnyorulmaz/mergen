@@ -1,6 +1,6 @@
 [package]
 name = "mergen"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 description = "Ultra-lightweight, single-binary Rust AI agent harness with token economy, two-tier SQLite FTS5 memory, self-evolving skills, in-process delegate sub-agents, optional embedded web UI, ACP v1 stdio support, and optional git worktree isolation."
 license = "MIT"

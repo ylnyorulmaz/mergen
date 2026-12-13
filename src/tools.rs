@@ -66,6 +66,11 @@ pub struct ToolContext<'a> {
     /// Id of the cron job this context runs, if any. A running job may list
     /// jobs but never add or remove one, so it cannot schedule itself again.
     pub cron_job: Option<&'a str>,
+    /// Verification gate checked when a turn that changed files ends.
+    /// Delegates inherit it, so a sub-agent's edits are verified too.
+    pub verify: Option<&'a crate::verify::VerifyGate>,
+    /// Evidence trail of the run. Delegates write into their parent's.
+    pub evidence: Option<&'a crate::evidence::EvidenceLog>,
 }
 
 /// Size and modification time of a file at the moment the agent saw it.
@@ -942,44 +947,31 @@ async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<Enve
         .unwrap_or(DEFAULT_BASH_TIMEOUT_SECS)
         .clamp(1, MAX_BASH_TIMEOUT_SECS);
 
-    let mut child = Command::new("bash");
-    child
-        .arg("-c")
-        .arg(&args.command)
-        .current_dir(ctx.cwd.as_path())
-        .kill_on_drop(true);
-    // API keys and the web token must never reach a model-controlled shell.
-    scrub_sensitive_env(&mut child);
-
-    let started = Instant::now();
-    let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.output()).await
-    {
-        Ok(result) => result.map_err(|e| format!("failed to spawn bash: {e}"))?,
-        Err(_) => {
+    let output = match run_shell(&args.command, ctx.cwd.as_path(), timeout_secs).await {
+        Ok(output) => output,
+        Err(ShellError::Spawn(err)) => return Err(Envelope::from_error_message(err)),
+        Err(ShellError::Timeout(elapsed)) => {
             return Err(Envelope::error(
                 "timeout",
                 format!("command timed out after {timeout_secs}s"),
             )
-            .field("dur", format_duration(started.elapsed()))
+            .field("dur", format_duration(elapsed))
             .with_next("narrow the command or raise `timeout_secs`"));
         }
     };
-    let duration = started.elapsed();
+    let duration = output.duration;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let mut combined = stdout.into_owned();
-    if !stderr.is_empty() {
+    let mut combined = output.stdout.clone();
+    if !output.stderr.is_empty() {
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');
         }
         combined.push_str("[stderr]\n");
-        combined.push_str(&stderr);
+        combined.push_str(&output.stderr);
     }
 
     let exit = output
-        .status
-        .code()
+        .code
         .map(|c| c.to_string())
         .unwrap_or_else(|| "signal".to_string());
     let total_lines = combined.lines().count();
@@ -987,7 +979,7 @@ async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<Enve
         .field("exit", exit)
         .field("dur", format_duration(duration))
         .field("lines", total_lines);
-    envelope.ok = output.status.success();
+    envelope.ok = output.success;
 
     if combined.trim().is_empty() {
         envelope.body = "(no output)".to_string();
@@ -1006,6 +998,54 @@ async fn run_bash_exec(args: BashExecArgs, ctx: &ToolContext<'_>) -> Result<Enve
     } else {
         Err(envelope)
     }
+}
+
+/// Output of a shell command.
+pub(crate) struct ShellOutput {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    /// `None` when the process was killed by a signal.
+    pub(crate) code: Option<i32>,
+    pub(crate) success: bool,
+    pub(crate) duration: Duration,
+}
+
+pub(crate) enum ShellError {
+    Spawn(String),
+    Timeout(Duration),
+}
+
+/// Runs `bash -c <command>` in `cwd` with the secret-scrubbed environment
+/// and a hard timeout. Shared by `bash_exec` and the verification gate.
+pub(crate) async fn run_shell(
+    command: &str,
+    cwd: &Path,
+    timeout_secs: u64,
+) -> Result<ShellOutput, ShellError> {
+    let mut child = Command::new("bash");
+    child
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .kill_on_drop(true);
+    // API keys and the web token must never reach a shell.
+    scrub_sensitive_env(&mut child);
+
+    let started = Instant::now();
+    let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.output()).await
+    {
+        Ok(result) => {
+            result.map_err(|e| ShellError::Spawn(format!("failed to spawn bash: {e}")))?
+        }
+        Err(_) => return Err(ShellError::Timeout(started.elapsed())),
+    };
+    Ok(ShellOutput {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        code: output.status.code(),
+        success: output.status.success(),
+        duration: started.elapsed(),
+    })
 }
 
 /// `0.3s`, `4.2s`, `75.0s`.
@@ -1042,7 +1082,7 @@ fn format_duration(duration: Duration) -> String {
 /// Saves `content` under `<workspace>/.mergen/logs/` and returns the path as
 /// the model should pass it to `read_file` (relative to the cwd when
 /// possible). Falls back to the temp dir if the workspace is not writable.
-fn save_log(ctx: &ToolContext<'_>, kind: &str, content: &str) -> Result<String, String> {
+pub(crate) fn save_log(ctx: &ToolContext<'_>, kind: &str, content: &str) -> Result<String, String> {
     let dir = ctx.workspace_root.join(LOG_DIR);
     let path = match write_log_file(&dir, kind, content) {
         Ok(path) => path,
@@ -1475,6 +1515,8 @@ async fn run_delegate(args: DelegateArgs, ctx: &mut ToolContext<'_>) -> Result<S
         mcp: None,
         cron: None,
         cron_job: None,
+        verify: ctx.verify,
+        evidence: ctx.evidence,
     };
 
     let result = crate::run_turn_core(
@@ -2416,6 +2458,8 @@ mod tests {
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         }
     }
 
@@ -2885,6 +2929,8 @@ exit 101"#;
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         };
 
         let start_res = execute_tool(
@@ -2957,6 +3003,8 @@ exit 101"#;
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         };
 
         skills::save_skill(&skills_dir, "check_disk", "Inspect disk space", "df -h")
@@ -3010,6 +3058,8 @@ exit 101"#;
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         };
 
         let write_res = execute_tool(
@@ -3107,6 +3157,8 @@ exit 101"#;
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         };
 
         // 1. Start checkpoint with use_worktree = true
@@ -3239,6 +3291,8 @@ exit 101"#;
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         };
 
         let res = execute_tool(
@@ -3387,6 +3441,8 @@ exit 101"#;
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         };
 
         let res = execute_tool(
@@ -3434,6 +3490,8 @@ exit 101"#;
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         };
 
         let res = execute_tool("delegate", r#"{"task":"   "}"#, &mut ctx).await;
@@ -3472,6 +3530,8 @@ exit 101"#;
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         };
 
         let res = execute_tool(
@@ -3524,6 +3584,8 @@ exit 101"#;
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         };
 
         let res = execute_tool(
@@ -3568,6 +3630,8 @@ exit 101"#;
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         };
 
         let res = execute_tool("delegate", r#"{"task":"anything"}"#, &mut ctx).await;
@@ -3657,6 +3721,8 @@ exit 101"#;
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         };
 
         let res = execute_tool(
@@ -3759,6 +3825,8 @@ exit 101"#;
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         };
 
         let res = execute_tool(
@@ -3865,6 +3933,8 @@ exit 101"#;
             mcp: None,
             cron: None,
             cron_job: None,
+            verify: None,
+            evidence: None,
         };
 
         let res = execute_tool("delegate", r#"{"task":"nested"}"#, &mut ctx).await;

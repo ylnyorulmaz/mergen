@@ -30,6 +30,7 @@ use serde_json::{json, Value};
 
 use crate::axi::{self, Envelope};
 use crate::config::{Config, ResolvedConfig};
+use crate::evidence::format_utc;
 use crate::memory::MemoryStore;
 use crate::tools::{self, ToolContext};
 use crate::{ChatBackend, ChatMessage, TurnObserver, TurnOptions, TurnOutcome};
@@ -328,6 +329,10 @@ pub(crate) struct CronEnv {
     pub(crate) home_dir: Option<PathBuf>,
     pub(crate) max_output_lines: usize,
     pub(crate) max_output_chars: usize,
+    /// `[verify]`: a job that changes files is verified like a session turn.
+    pub(crate) verify: Option<crate::verify::VerifyGate>,
+    /// Trace directory when `[evidence]` is on; each run gets its own file.
+    pub(crate) evidence_dir: Option<PathBuf>,
 }
 
 impl CronEnv {
@@ -359,6 +364,8 @@ impl CronEnv {
             home_dir: resolved.home_dir.clone(),
             max_output_lines: resolved.cfg.max_output_lines.max(1),
             max_output_chars: resolved.cfg.max_output_chars.max(256),
+            verify: crate::verify::VerifyGate::from_config(&resolved.cfg, workspace_root),
+            evidence_dir: crate::evidence::trace_dir(&resolved.cfg, workspace_root),
         }
     }
 }
@@ -680,6 +687,12 @@ impl CronService {
         let session_id = format!("mergen-cron-{}", job.id);
         let max_turns = job.max_turns.clamp(1, MAX_TURNS_CAP);
         let timeout = Duration::from_secs(job.timeout_secs.clamp(1, MAX_TIMEOUT_SECS));
+        let evidence = env.evidence_dir.as_ref().map(|dir| {
+            crate::evidence::EvidenceLog::new(
+                dir.clone(),
+                crate::evidence::new_run_id(&format!("cron-{}", job.id)),
+            )
+        });
 
         let outcome = {
             let mut ctx = ToolContext {
@@ -700,6 +713,8 @@ impl CronService {
                 mcp: None,
                 cron: Some(self),
                 cron_job: Some(&job.id),
+                verify: env.verify.as_ref(),
+                evidence: evidence.as_ref(),
             };
             let opts = TurnOptions {
                 tools_schema: &env.tools_schema,
@@ -738,6 +753,7 @@ impl CronService {
                         tokens,
                     ),
                     TurnOutcome::Cancelled => ("error", "cancelled".to_string(), tokens),
+                    TurnOutcome::VerifyFailed => ("verify_failed", result.final_text, tokens),
                 }
             }
             Ok(Err(err)) if err.starts_with("reached max tool iterations") => (
@@ -772,6 +788,17 @@ impl CronService {
                 None
             }
         };
+        if let Some(trail) = &evidence {
+            let mut step = crate::evidence::Step::new(
+                crate::evidence::EvidenceKind::CronRun,
+                format!("cron {} ({})", job.id, job.name),
+                &format!("{status}: {summary}"),
+            );
+            step.exit_code = Some(i32::from(status != "ok"));
+            step.log_path = log.clone();
+            step.tokens_used = tokens.map(|(input, output)| input + output).unwrap_or(0);
+            trail.record(step);
+        }
         RunReport {
             status,
             summary,
@@ -1044,34 +1071,6 @@ pub(crate) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// `2026-12-13T09:05:00Z`.
-pub(crate) fn format_utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rem / 3_600,
-        (rem % 3_600) / 60,
-        rem % 60
-    )
-}
-
-/// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's
-/// `civil_from_days`).
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (year, month, day)
-}
-
 /// 8 hex characters, unique among `jobs`.
 fn new_job_id(jobs: &[CronJob]) -> String {
     loop {
@@ -1272,6 +1271,8 @@ mod tests {
             home_dir: None,
             max_output_lines: 40,
             max_output_chars: 4_000,
+            verify: None,
+            evidence_dir: None,
         })
     }
 
@@ -1333,13 +1334,6 @@ mod tests {
             .unwrap_err()
             .render()
             .contains("60s minimum"));
-    }
-
-    #[test]
-    fn utc_formatting_matches_known_dates() {
-        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
-        assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");
-        assert_eq!(format_utc(1_797_159_600), "2026-12-13T11:00:00Z");
     }
 
     #[test]
@@ -1759,6 +1753,61 @@ mod tests {
             assert!(!stored.running);
             service.remove(&stored.id).unwrap();
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_changes_files_is_verified_and_traced() {
+        let root = test_root("verify");
+        let service = Arc::new(CronService::new(&root, settings()));
+        let job = service
+            .add("edit", "in=1s", "write a file", None, 0)
+            .unwrap();
+        let backend = Arc::new(QueueBackend::new(vec![
+            tool_reply("write_file", json!({"path": "out.txt", "content": "x\n"})),
+            text_reply("wrote it"),
+        ]));
+        let mut env = Arc::try_unwrap(test_env(&root, backend)).ok().unwrap();
+        env.verify = Some(crate::verify::VerifyGate {
+            command: Some("echo 'error: lint failed' >&2; exit 1".to_string()),
+            timeout_secs: 10,
+            max_retries: 0,
+            allowed_paths: Vec::new(),
+            ignored_dir: None,
+        });
+        env.evidence_dir = Some(root.join(".mergen/traces"));
+        let env = Arc::new(env);
+        join_all(service.tick(&env, 1).unwrap()).await;
+
+        let event = &service.recent_events()[0];
+        assert_eq!(event.status, "verify_failed");
+        assert!(
+            event.summary.contains("[VERIFY_FAILED]"),
+            "{}",
+            event.summary
+        );
+
+        let traces: Vec<_> = std::fs::read_dir(root.join(".mergen/traces"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(traces.len(), 1);
+        let name = traces[0].file_name().unwrap().to_str().unwrap().to_string();
+        assert!(name.starts_with(&format!("cron-{}-", job.id)), "{name}");
+        let text = std::fs::read_to_string(&traces[0]).unwrap();
+        let kinds: Vec<String> = text
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["kind"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(kinds, ["file_edit", "verify_hook", "cron_run"]);
+        let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(last["exit_code"], 1);
+        assert_eq!(last["log_path"].as_str(), event.log.as_deref());
         let _ = std::fs::remove_dir_all(&root);
     }
 

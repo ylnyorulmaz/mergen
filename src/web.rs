@@ -289,6 +289,9 @@ pub(crate) struct WebState {
     /// Scheduled jobs of the workspace (an empty placeholder without
     /// `cron`). Shared with the scheduler task; `/reset` leaves them alone.
     pub(crate) cron: Arc<crate::SessionCron>,
+    /// The session's evidence trail (fixed at startup), when `[evidence]`
+    /// is on. `/reset` starts a new run.
+    pub(crate) evidence: Option<crate::evidence::EvidenceLog>,
 }
 
 impl WebState {
@@ -1229,10 +1232,14 @@ async fn handle_slash_command(state: &WebState, input: &str) -> Option<String> {
             state.files.clear();
             // Running MCP servers stop and their tool lists are forgotten.
             state.mcp.shutdown_all().await;
-            Some(
+            let mut note =
                 "Conversation cleared, fixed system prompt rebuilt and telemetry zeroed."
-                    .to_string(),
-            )
+                    .to_string();
+            // A new evidence run; the previous trace file is kept.
+            if let Some(log) = &state.evidence {
+                note.push_str(&format!(" Evidence run: {}.", log.rotate("web")));
+            }
+            Some(note)
         }
         _ => None,
     }
@@ -1545,6 +1552,10 @@ async fn stream_chat_turn(
         let client = Arc::clone(&*turn_state.client.read().await);
         let delegate = Arc::clone(&*turn_state.delegate.read().await);
         let mut delegate_usage = crate::delegate::DelegateUsage::default();
+        // Built per turn, so a `[verify]` change saved in Settings applies
+        // to the next message.
+        let verify_gate =
+            crate::verify::VerifyGate::from_config(&resolved.cfg, &turn_state.base_cwd);
         let gauge = {
             let telemetry = turn_state.telemetry.lock().await;
             crate::gauge::GaugeContext::new(&telemetry, &resolved.cfg)
@@ -1568,6 +1579,8 @@ async fn stream_chat_turn(
                 mcp: Some(&turn_state.mcp),
                 cron: Some(turn_state.cron.as_ref()),
                 cron_job: None,
+                verify: verify_gate.as_ref(),
+                evidence: turn_state.evidence.as_ref(),
             };
             let opts = TurnOptions {
                 tools_schema: &turn_state.tools_schema,
@@ -1763,6 +1776,20 @@ impl crate::TurnObserver for WebObserver {
             .tx
             .send(("telemetry".to_string(), json!({ "text": summary })));
     }
+
+    fn on_verify(&mut self, event: &crate::verify::VerifyEvent) {
+        let _ = self.tx.send((
+            "verify".to_string(),
+            json!({
+                "passed": event.passed,
+                "attempt": event.attempt,
+                "max_retries": event.max_retries,
+                "gave_up": event.gave_up,
+                "hook": event.hook,
+                "message": event.message,
+            }),
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -1866,6 +1893,8 @@ mod tests {
             pricing: None,
             mcp: None,
             cron: None,
+            verify: None,
+            evidence: None,
         }
     }
 
@@ -1903,6 +1932,7 @@ mod tests {
         };
         let memory = Arc::new(MemoryStore::open(&resolved.db_path).unwrap());
         let model = resolved.cfg.model.clone();
+        let evidence = crate::evidence::EvidenceLog::from_config(&resolved.cfg, root, "web");
         Arc::new(WebState {
             resolved: tokio::sync::RwLock::new(resolved),
             memory,
@@ -1929,6 +1959,7 @@ mod tests {
             files: crate::tools::FileTracker::default(),
             mcp: crate::SessionMcp::from_config(&test_config(root), root),
             cron: Arc::new(crate::SessionCron::from_config(&test_config(root), root)),
+            evidence,
         })
     }
 
@@ -3585,5 +3616,74 @@ mod tests {
         assert!(code.contains("textContent"));
         assert!(!code.contains("innerHTML"), "{code}");
         assert!(ui.contains(r#"<section id="cronCard" style="display:none">"#));
+    }
+    #[tokio::test]
+    async fn verify_events_stream_and_reset_starts_a_new_evidence_run() {
+        let root = unique_dir("verify-web");
+        let path = write_test_config(&root);
+        let mut raw = std::fs::read_to_string(&path).unwrap();
+        raw.push_str(
+            "\n[verify]\ncommand = \"test -f done.txt\"\nmax_retries = 1\n\n[evidence]\ndir = \".mergen/traces\"\n",
+        );
+        std::fs::write(&path, raw).unwrap();
+        let backend = Arc::new(MockBackend::new(vec![
+            (
+                tool_call_message("write_file", r#"{"path":"a.txt","content":"x"}"#),
+                None,
+            ),
+            (text_message("first try"), None),
+            (
+                tool_call_message("write_file", r#"{"path":"done.txt","content":"ok"}"#),
+                None,
+            ),
+            (text_message("second try"), None),
+        ]));
+        let state = test_state_with_config(&root, backend, None, Some(path)).await;
+        let addr = start_server(Arc::clone(&state)).await;
+
+        let response = raw_request(
+            &addr,
+            &post_request(
+                "/api/chat",
+                r#"{"message":"make it pass"}"#,
+                Some(TEST_TOKEN),
+            ),
+        )
+        .await;
+        assert!(response.contains("event: verify"), "{response}");
+        assert!(
+            response.contains("[VERIFY_FAILED] test -f done.txt exited with 1"),
+            "{response}"
+        );
+        assert!(response.contains(r#""passed":true"#), "{response}");
+
+        let log = state.evidence.as_ref().expect("evidence on");
+        let first_run = log.run_id();
+        let first_path = log.path();
+        let first = std::fs::read_to_string(&first_path).unwrap();
+        assert_eq!(first.lines().count(), 4, "{first}");
+
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", r#"{"message":"/reset"}"#, Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.contains("Evidence run: web-"), "{response}");
+        assert_ne!(log.run_id(), first_run);
+        assert_eq!(
+            std::fs::read_to_string(&first_path).unwrap(),
+            first,
+            "old trail kept"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_ui_renders_verify_events_as_escaped_text() {
+        let ui = include_str!("../assets/ui.html");
+        let start = ui.find("case \"verify\":").expect("verify handler");
+        let code = &ui[start..start + 800];
+        assert!(code.contains("addSystem("), "{code}");
+        assert!(!code.contains("innerHTML"), "{code}");
     }
 }
