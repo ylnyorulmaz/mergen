@@ -281,6 +281,8 @@ pub(crate) struct WebState {
     /// The tool cwd of the session. It survives between turns, so a worktree
     /// entered with `checkpoint_start` stays active for the next message.
     pub(crate) cwd: tokio::sync::Mutex<PathBuf>,
+    /// File versions the agent has seen, for `edit_file`'s stale check.
+    pub(crate) files: crate::tools::FileTracker,
 }
 
 impl WebState {
@@ -530,6 +532,10 @@ async fn serve_ui(stream: &mut TcpStream) -> Result<(), String> {
 async fn status_payload(state: &WebState) -> Value {
     let telemetry = state.telemetry.lock().await.clone();
     let (model, subagent_model) = state.models().await;
+    let (pricing, context_window) = {
+        let resolved = state.resolved().await;
+        (resolved.cfg.pricing, resolved.cfg.context_window_tokens())
+    };
     // A token is always required; kept in the payload for the UI.
     let auth_required = true;
 
@@ -548,6 +554,10 @@ async fn status_payload(state: &WebState) -> Value {
             "user_turns": telemetry.user_turns,
             "delegate_turns": telemetry.delegate_turns,
             "cache_hit_ratio_pct": telemetry.cache_hit_ratio_pct(),
+            "cost_usd": telemetry.cost_usd(pricing.as_ref()),
+            "elapsed_secs": telemetry.elapsed_secs(),
+            "context_tokens": telemetry.last_context_tokens,
+            "context_window": context_window,
         },
     })
 }
@@ -1041,8 +1051,13 @@ async fn handle_config_update(state: &WebState, payload: &Value) -> Result<Confi
 async fn handle_slash_command(state: &WebState, input: &str) -> Option<String> {
     match input {
         "/stats" => {
+            let pricing = state.resolved().await.cfg.pricing;
             let telemetry = state.telemetry.lock().await;
-            Some(telemetry.format_stats_with_delegate())
+            Some(format!(
+                "{}\n{}",
+                telemetry.format_stats_with_delegate(),
+                telemetry.format_cost_and_time(pricing.as_ref())
+            ))
         }
         "/skills" => {
             let payload = skills_payload(state).await;
@@ -1073,7 +1088,13 @@ async fn handle_slash_command(state: &WebState, input: &str) -> Option<String> {
             messages.clear();
             messages.push(crate::system_chat_message(fresh));
             *state.cwd.lock().await = state.base_cwd.clone();
-            Some("Conversation cleared and fixed system prompt rebuilt.".to_string())
+            // Every counter of the telemetry card starts again from zero.
+            state.telemetry.lock().await.reset();
+            state.files.clear();
+            Some(
+                "Conversation cleared, fixed system prompt rebuilt and telemetry zeroed."
+                    .to_string(),
+            )
         }
         _ => None,
     }
@@ -1384,6 +1405,10 @@ async fn stream_chat_turn(
         let client = Arc::clone(&*turn_state.client.read().await);
         let delegate = Arc::clone(&*turn_state.delegate.read().await);
         let mut delegate_usage = crate::delegate::DelegateUsage::default();
+        let gauge = {
+            let telemetry = turn_state.telemetry.lock().await;
+            crate::gauge::GaugeContext::new(&telemetry, &resolved.cfg)
+        };
         let result = {
             let mut tool_ctx = crate::tools::ToolContext {
                 memory: &turn_state.memory,
@@ -1399,12 +1424,14 @@ async fn stream_chat_turn(
                 delegate_usage: Some(&mut delegate_usage),
                 allowed_tools: None,
                 depth: 0,
+                file_tracker: Some(&turn_state.files),
             };
             let opts = TurnOptions {
                 tools_schema: &turn_state.tools_schema,
                 user_input: &turn_input,
                 max_iterations: resolved.cfg.max_tool_iterations,
                 session_id: Some(&turn_state.session_id),
+                gauge: Some(&gauge),
             };
             let mut observer = WebObserver { tx };
             crate::run_turn_core(
@@ -1427,12 +1454,7 @@ async fn stream_chat_turn(
             if let Ok(turn) = &result {
                 telemetry.add_turn(&turn.telemetry);
             }
-            telemetry.add_delegate_usage(
-                delegate_usage.prompt_tokens,
-                delegate_usage.cached_tokens,
-                delegate_usage.completion_tokens,
-                delegate_usage.turns,
-            );
+            telemetry.add_delegate_usage(&delegate_usage);
         }
         result
     });
@@ -1697,6 +1719,8 @@ mod tests {
             skills_dir: root.join("skills").display().to_string(),
             soul_path: root.join("SOUL.md").display().to_string(),
             memory_path: root.join("MEMORY.md").display().to_string(),
+            context_window: None,
+            pricing: None,
         }
     }
 
@@ -1757,6 +1781,7 @@ mod tests {
             models: tokio::sync::Mutex::new((model, None)),
             config_path,
             cwd: tokio::sync::Mutex::new(root.to_path_buf()),
+            files: crate::tools::FileTracker::default(),
         })
     }
 
@@ -2035,6 +2060,7 @@ mod tests {
                 prompt_tokens_details: None,
                 cached_tokens: Some(3),
                 cache_read_input_tokens: None,
+                cost: None,
             }),
         )]));
         let state = test_state(&root, backend, None).await;
@@ -2060,6 +2086,78 @@ mod tests {
             "the final message must be streamed, got: {response}"
         );
         assert!(response.contains("event: done"), "got: {response}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Reads `/api/status` and returns its telemetry object.
+    async fn status_telemetry(addr: &str) -> Value {
+        let response = raw_request(addr, &get_request("/api/status", Some(TEST_TOKEN))).await;
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let status: Value = serde_json::from_str(body).unwrap();
+        status["telemetry"].clone()
+    }
+
+    #[tokio::test]
+    async fn reset_zeroes_the_telemetry_card_immediately() {
+        let root = unique_dir("chat-reset");
+        let backend = Arc::new(MockBackend::new(vec![(
+            text_message("counted"),
+            Some(Usage {
+                prompt_tokens: 1_000,
+                completion_tokens: 40,
+                prompt_tokens_details: None,
+                cached_tokens: Some(600),
+                cache_read_input_tokens: None,
+                cost: Some(0.03),
+            }),
+        )]));
+        let state = test_state(&root, backend, None).await;
+        let addr = start_server(Arc::clone(&state)).await;
+
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", "{\"message\":\"count me\"}", Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.contains("event: done"), "got: {response}");
+        let before = status_telemetry(&addr).await;
+        assert_eq!(before["prompt_tokens"], 1_000);
+        assert_eq!(before["cached_tokens"], 600);
+        assert_eq!(before["llm_turns"], 1);
+        assert_eq!(before["user_turns"], 1);
+        assert_eq!(before["context_tokens"], 1_040);
+        assert!(before["cost_usd"].as_f64().unwrap() > 0.0, "{before}");
+
+        let response = raw_request(
+            &addr,
+            &post_request("/api/chat", "{\"message\":\"/reset\"}", Some(TEST_TOKEN)),
+        )
+        .await;
+        assert!(response.contains("telemetry zeroed"), "got: {response}");
+
+        // The very next status poll, which the UI issues right after the
+        // stream ends, already shows a clean card.
+        let after = status_telemetry(&addr).await;
+        for key in [
+            "prompt_tokens",
+            "cached_tokens",
+            "completion_tokens",
+            "llm_turns",
+            "user_turns",
+            "delegate_turns",
+            "elapsed_secs",
+            "context_tokens",
+        ] {
+            assert_eq!(after[key], 0, "{key} survived /reset: {after}");
+        }
+        assert_eq!(after["cache_hit_ratio_pct"].as_f64(), Some(0.0));
+        assert!(after["cost_usd"].is_null(), "{after}");
+        assert_eq!(
+            state.messages.lock().await.len(),
+            1,
+            "only the prefix remains"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2546,6 +2644,7 @@ mod tests {
             prompt_tokens_details: None,
             cached_tokens: None,
             cache_read_input_tokens: None,
+            cost: None,
         })
     }
 

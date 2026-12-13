@@ -1,6 +1,8 @@
 mod acp;
+mod axi;
 mod config;
 mod delegate;
+mod gauge;
 mod memory;
 mod playbooks;
 mod skills;
@@ -105,6 +107,9 @@ pub(crate) struct Usage {
     pub(crate) cached_tokens: Option<u64>,
     #[serde(default)]
     pub(crate) cache_read_input_tokens: Option<u64>,
+    /// Cost of the call in USD, when the provider reports it (OpenRouter).
+    #[serde(default)]
+    pub(crate) cost: Option<f64>,
 }
 
 impl Usage {
@@ -134,6 +139,13 @@ pub(crate) struct TurnTelemetry {
     pub(crate) cached_tokens: u64,
     pub(crate) completion_tokens: u64,
     pub(crate) llm_turns: u64,
+    /// Context size (prompt + completion) of the latest call with usage data.
+    pub(crate) last_context_tokens: u64,
+    /// Sum of provider-reported call costs, and how many calls reported one.
+    pub(crate) reported_cost_usd: f64,
+    pub(crate) reported_cost_calls: u64,
+    /// Wall-clock time spent inside the turn.
+    pub(crate) elapsed: Duration,
 }
 
 impl TurnTelemetry {
@@ -143,6 +155,14 @@ impl TurnTelemetry {
             self.prompt_tokens += u.prompt_tokens;
             self.cached_tokens += u.cached_input_tokens();
             self.completion_tokens += u.completion_tokens;
+            let context = u.prompt_tokens + u.completion_tokens;
+            if context > 0 {
+                self.last_context_tokens = context;
+            }
+            if let Some(cost) = u.cost.filter(|c| c.is_finite() && *c >= 0.0) {
+                self.reported_cost_usd += cost;
+                self.reported_cost_calls += 1;
+            }
         }
     }
 
@@ -166,6 +186,13 @@ pub(crate) struct SessionTelemetry {
     pub(crate) delegate_cached_tokens: u64,
     pub(crate) delegate_completion_tokens: u64,
     pub(crate) delegate_turns: u64,
+    /// Context size of the main agent's latest call.
+    pub(crate) last_context_tokens: u64,
+    /// Provider-reported cost (delegates included) and how many calls had one.
+    pub(crate) reported_cost_usd: f64,
+    pub(crate) reported_cost_calls: u64,
+    /// Time spent working inside turns (idle time at the prompt excluded).
+    pub(crate) active: Duration,
 }
 
 impl SessionTelemetry {
@@ -175,25 +202,62 @@ impl SessionTelemetry {
         self.completion_tokens += turn.completion_tokens;
         self.llm_turns += turn.llm_turns;
         self.user_turns += 1;
+        if turn.last_context_tokens > 0 {
+            self.last_context_tokens = turn.last_context_tokens;
+        }
+        self.reported_cost_usd += turn.reported_cost_usd;
+        self.reported_cost_calls += turn.reported_cost_calls;
+        self.active += turn.elapsed;
     }
 
     /// Merges a delegate sub-agent's usage into the parent session totals.
-    pub(crate) fn add_delegate_usage(
-        &mut self,
-        prompt_tokens: u64,
-        cached_tokens: u64,
-        completion_tokens: u64,
-        turns: u64,
-    ) {
-        self.delegate_prompt_tokens += prompt_tokens;
-        self.delegate_cached_tokens += cached_tokens;
-        self.delegate_completion_tokens += completion_tokens;
-        self.delegate_turns += turns;
+    pub(crate) fn add_delegate_usage(&mut self, usage: &delegate::DelegateUsage) {
+        self.delegate_prompt_tokens += usage.prompt_tokens;
+        self.delegate_cached_tokens += usage.cached_tokens;
+        self.delegate_completion_tokens += usage.completion_tokens;
+        self.delegate_turns += usage.turns;
 
-        self.prompt_tokens += prompt_tokens;
-        self.cached_tokens += cached_tokens;
-        self.completion_tokens += completion_tokens;
-        self.llm_turns += turns;
+        self.prompt_tokens += usage.prompt_tokens;
+        self.cached_tokens += usage.cached_tokens;
+        self.completion_tokens += usage.completion_tokens;
+        self.llm_turns += usage.turns;
+        self.reported_cost_usd += usage.reported_cost_usd;
+        self.reported_cost_calls += usage.reported_cost_calls;
+    }
+
+    /// Clears every counter, as `/reset` does: tokens, cache, turns, delegate
+    /// usage, cost and elapsed time all start again from zero.
+    pub(crate) fn reset(&mut self) {
+        *self = SessionTelemetry::default();
+    }
+
+    /// Estimated session cost in USD (see [`gauge::estimate_cost`]).
+    pub(crate) fn cost_usd(&self, pricing: Option<&config::PricingConfig>) -> Option<f64> {
+        gauge::estimate_cost(
+            pricing,
+            self.prompt_tokens,
+            self.cached_tokens,
+            self.completion_tokens,
+            self.reported_cost_usd,
+            self.reported_cost_calls,
+        )
+    }
+
+    /// Seconds spent working in this session.
+    pub(crate) fn elapsed_secs(&self) -> u64 {
+        self.active.as_secs()
+    }
+
+    /// `/stats` footer with the estimated cost and the active time.
+    pub(crate) fn format_cost_and_time(&self, pricing: Option<&config::PricingConfig>) -> String {
+        let cost = self
+            .cost_usd(pricing)
+            .map(|c| format!("${}", gauge::format_cost(c)))
+            .unwrap_or_else(|| "n/a (set [pricing] in mergen.toml)".to_string());
+        format!(
+            "- Estimated cost:    {cost}\n- Active time:       {}",
+            gauge::format_elapsed(self.elapsed_secs())
+        )
     }
 
     pub(crate) fn cache_hit_ratio_pct(&self) -> f64 {
@@ -721,6 +785,16 @@ fn chat_completions_url(base_url: &str) -> String {
     }
 }
 
+/// The three-line tool-output contract shipped in the default `SOUL.md`.
+///
+/// It is static text, so it never disturbs the cached prompt prefix; it is
+/// also used when no `SOUL.md` exists.
+pub(crate) const TOOL_OUTPUT_CONTRACT: &str = concat!(
+    "- **Tool Output Contract:** Every tool result starts with a status line (`ok=… exit=… count=…`); lists arrive as TOON tables (`name[N]{cols}:` then one comma-separated row per line).\n",
+    "- **Logs on Demand:** Long logs are summarized and the full copy is saved under `.mergen/logs/`; read it (with a line range) only when the summary is not enough, and follow `next:` hints after errors or clipping.\n",
+    "- **Fuel Gauge:** Each tool result ends with `[gauge turn=… ctx=… cache=… cost=… elapsed=…]`; use it to pace your context and budget, never quote it back.",
+);
+
 /// Assembles the immutable, cache-friendly system prompt prefix:
 /// 1. `SOUL.md`
 /// 2. `MEMORY.md` (hot memory, capped at ~60 lines)
@@ -736,8 +810,9 @@ pub(crate) fn build_fixed_system_prompt(
     workspace_root: &Path,
     home_dir: Option<&Path>,
 ) -> String {
-    let soul = std::fs::read_to_string(soul_path)
-        .unwrap_or_else(|_| "You are Mergen, a concise terminal AI agent.".to_string());
+    let soul = std::fs::read_to_string(soul_path).unwrap_or_else(|_| {
+        format!("You are Mergen, a concise terminal AI agent.\n\n{TOOL_OUTPUT_CONTRACT}")
+    });
     let hot_memory = memory::read_hot_memory(memory_path);
     let skills_index = skills::build_skills_index(skills_dir)
         .unwrap_or_else(|e| format!("(failed to index skills: {e})"));
@@ -1081,6 +1156,10 @@ pub(crate) struct TurnOptions<'a> {
     pub(crate) user_input: &'a str,
     pub(crate) max_iterations: usize,
     pub(crate) session_id: Option<&'a str>,
+    /// When set, every tool result ends with a `[gauge ...]` line. The
+    /// delegate runs without one: its transcript is short-lived and bounded
+    /// by `max_turns`, and the parent's gauge already includes its usage.
+    pub(crate) gauge: Option<&'a gauge::GaugeContext>,
 }
 
 /// Outcome of a completed turn, including the assistant's final text.
@@ -1118,6 +1197,56 @@ pub(crate) async fn run_turn_core<B, O>(
     opts: &TurnOptions<'_>,
     cancel_rx: &mut Option<&mut watch::Receiver<bool>>,
     observer: &mut O,
+) -> Result<TurnResult, String>
+where
+    B: ChatBackend + ?Sized,
+    O: TurnObserver + ?Sized,
+{
+    let started = std::time::Instant::now();
+    let mut result = run_turn_loop(
+        client, messages, tool_ctx, opts, cancel_rx, observer, started,
+    )
+    .await;
+    if let Ok(turn) = &mut result {
+        turn.telemetry.elapsed = started.elapsed();
+    }
+    result
+}
+
+/// Builds a `tool` message. With a gauge, its reading becomes the last line,
+/// so the cached prefix (system prompt and earlier messages) never changes.
+fn tool_message(
+    content: String,
+    call: &ToolCall,
+    opts: &TurnOptions<'_>,
+    turn: &TurnTelemetry,
+    delegate: Option<&delegate::DelegateUsage>,
+    started: std::time::Instant,
+) -> ChatMessage {
+    let content = match opts.gauge {
+        Some(gauge) => {
+            let reading = gauge.reading(turn, delegate, started.elapsed());
+            format!("{}\n{reading}", content.trim_end())
+        }
+        None => content,
+    };
+    ChatMessage {
+        role: "tool".to_string(),
+        content: Some(content),
+        tool_calls: None,
+        tool_call_id: Some(call.id.clone()),
+        name: Some(call.function.name.clone()),
+    }
+}
+
+async fn run_turn_loop<B, O>(
+    client: &B,
+    messages: &mut Vec<ChatMessage>,
+    tool_ctx: &mut ToolContext<'_>,
+    opts: &TurnOptions<'_>,
+    cancel_rx: &mut Option<&mut watch::Receiver<bool>>,
+    observer: &mut O,
+    started: std::time::Instant,
 ) -> Result<TurnResult, String>
 where
     B: ChatBackend + ?Sized,
@@ -1185,25 +1314,27 @@ where
         for call in pending_calls {
             if tripped.is_some() {
                 // Keep OpenAI tool_call_id history balanced if an earlier call tripped the breaker.
-                messages.push(ChatMessage {
-                    role: "tool".to_string(),
-                    content: Some("SKIPPED: aborted by loop breaker".to_string()),
-                    tool_calls: None,
-                    tool_call_id: Some(call.id),
-                    name: Some(call.function.name),
-                });
+                messages.push(tool_message(
+                    "ok=false err=skipped\naborted by loop breaker".to_string(),
+                    &call,
+                    opts,
+                    &turn_telemetry,
+                    tool_ctx.delegate_usage.as_deref(),
+                    started,
+                ));
                 continue;
             }
 
             if cancelled || is_cancelled(cancel_rx) {
                 cancelled = true;
-                messages.push(ChatMessage {
-                    role: "tool".to_string(),
-                    content: Some("CANCELLED: turn cancelled by client".to_string()),
-                    tool_calls: None,
-                    tool_call_id: Some(call.id),
-                    name: Some(call.function.name),
-                });
+                messages.push(tool_message(
+                    "ok=false err=cancelled\nturn cancelled by client".to_string(),
+                    &call,
+                    opts,
+                    &turn_telemetry,
+                    tool_ctx.delegate_usage.as_deref(),
+                    started,
+                ));
                 continue;
             }
 
@@ -1218,13 +1349,14 @@ where
             let Some(exec) = exec_opt else {
                 cancelled = true;
                 observer.on_tool_finish(&call.id, &call.function.name, "Cancelled by client", true);
-                messages.push(ChatMessage {
-                    role: "tool".to_string(),
-                    content: Some("CANCELLED: turn cancelled by client".to_string()),
-                    tool_calls: None,
-                    tool_call_id: Some(call.id),
-                    name: Some(call.function.name),
-                });
+                messages.push(tool_message(
+                    "ok=false err=cancelled\nturn cancelled by client".to_string(),
+                    &call,
+                    opts,
+                    &turn_telemetry,
+                    tool_ctx.delegate_usage.as_deref(),
+                    started,
+                ));
                 continue;
             };
 
@@ -1245,13 +1377,14 @@ where
                 loop_breaker.record_success();
             }
 
-            messages.push(ChatMessage {
-                role: "tool".to_string(),
-                content: Some(exec.output),
-                tool_calls: None,
-                tool_call_id: Some(call.id),
-                name: Some(call.function.name),
-            });
+            messages.push(tool_message(
+                exec.output,
+                &call,
+                opts,
+                &turn_telemetry,
+                tool_ctx.delegate_usage.as_deref(),
+                started,
+            ));
         }
 
         if cancelled {
@@ -1292,6 +1425,10 @@ pub(crate) struct CliTurnEnv<'a> {
     pub(crate) tools_schema: &'a Value,
     pub(crate) delegate_backend: &'a Arc<dyn ChatBackend + Send + Sync>,
     pub(crate) session_id: &'a str,
+    /// Source of the gauge's context window and prices.
+    pub(crate) config: &'a Config,
+    /// File versions the agent has seen, for `edit_file`'s stale check.
+    pub(crate) file_tracker: &'a tools::FileTracker,
 }
 
 /// Runs one CLI turn and merges its delegate usage into the session totals.
@@ -1313,6 +1450,7 @@ where
     O: TurnObserver + ?Sized,
 {
     let mut delegate_usage = delegate::DelegateUsage::default();
+    let gauge = gauge::GaugeContext::new(session_telemetry, env.config);
     let result = {
         let mut tool_ctx = ToolContext {
             memory: env.memory,
@@ -1328,6 +1466,7 @@ where
             delegate_usage: Some(&mut delegate_usage),
             allowed_tools: None,
             depth: 0,
+            file_tracker: Some(env.file_tracker),
         };
         run_agent_turn(
             client,
@@ -1338,6 +1477,7 @@ where
                 user_input,
                 max_iterations: env.max_iterations,
                 session_id: Some(env.session_id),
+                gauge: Some(&gauge),
             },
             session_telemetry,
             observer,
@@ -1345,12 +1485,7 @@ where
         )
         .await
     };
-    session_telemetry.add_delegate_usage(
-        delegate_usage.prompt_tokens,
-        delegate_usage.cached_tokens,
-        delegate_usage.completion_tokens,
-        delegate_usage.turns,
-    );
+    session_telemetry.add_delegate_usage(&delegate_usage);
     result
 }
 
@@ -1535,6 +1670,7 @@ async fn run_web_mode(host: &str, port: u16) -> Result<(), String> {
         config: tokio::sync::Mutex::new(web_config),
         config_path: config::discover_config_path(),
         cwd: tokio::sync::Mutex::new(base_cwd.clone()),
+        files: tools::FileTracker::default(),
     });
 
     web::serve(state).await
@@ -1649,6 +1785,7 @@ async fn run() -> Result<(), String> {
             }
             _ => Arc::new(client.clone_for_delegate()),
         };
+    let file_tracker = tools::FileTracker::default();
     let turn_env = CliTurnEnv {
         memory: &memory_store,
         skills_dir: &resolved.skills_dir,
@@ -1661,6 +1798,8 @@ async fn run() -> Result<(), String> {
         tools_schema: &tools_schema,
         delegate_backend: &delegate_client,
         session_id: &session_id,
+        config: &resolved.cfg,
+        file_tracker: &file_tracker,
     };
 
     if let CliMode::OneShot(prompt) = mode {
@@ -1744,7 +1883,11 @@ async fn run() -> Result<(), String> {
         match input {
             "/exit" | "/quit" => break,
             "/stats" => {
-                println!("{}", session_telemetry.format_stats_with_delegate());
+                println!(
+                    "{}\n{}",
+                    session_telemetry.format_stats_with_delegate(),
+                    session_telemetry.format_cost_and_time(resolved.cfg.pricing.as_ref())
+                );
             }
             "/worktrees" => {
                 println!("{}", handle_worktrees_command(&base_cwd, &active_cwd));
@@ -1787,7 +1930,11 @@ async fn run() -> Result<(), String> {
                 messages.clear();
                 messages.push(system_chat_message(fresh_prefix));
                 active_cwd = base_cwd.clone();
-                eprintln!("[reset] conversation cleared and fixed system prompt rebuilt.");
+                session_telemetry.reset();
+                file_tracker.clear();
+                eprintln!(
+                    "[reset] conversation cleared, fixed system prompt rebuilt and telemetry zeroed."
+                );
             }
             "/skills" => {
                 let counts = memory_store.get_skill_usage_counts().unwrap_or_default();
@@ -1989,8 +2136,16 @@ mod tests {
     #[test]
     fn delegate_usage_is_aggregated_into_the_session_telemetry() {
         let mut session = SessionTelemetry::default();
-        session.add_delegate_usage(500, 200, 80, 3);
-        session.add_delegate_usage(100, 50, 20, 1);
+        let usage =
+            |prompt_tokens, cached_tokens, completion_tokens, turns| delegate::DelegateUsage {
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens,
+                turns,
+                ..delegate::DelegateUsage::default()
+            };
+        session.add_delegate_usage(&usage(500, 200, 80, 3));
+        session.add_delegate_usage(&usage(100, 50, 20, 1));
 
         assert_eq!(session.delegate_prompt_tokens, 600);
         assert_eq!(session.delegate_cached_tokens, 250);
@@ -2263,6 +2418,8 @@ mod tests {
             skills_dir: String::new(),
             soul_path: String::new(),
             memory_path: String::new(),
+            context_window: None,
+            pricing: None,
         };
         std::env::set_var("MERGEN_TEST_KEY", "test-key");
 
@@ -2382,6 +2539,26 @@ mod tests {
 
     pub(crate) const OK_CHAT_BODY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#;
 
+    /// A configuration for tests that never reach a real endpoint.
+    fn plain_config() -> Config {
+        Config {
+            api_url: "http://127.0.0.1:1/v1".to_string(),
+            api_key_env: "MERGEN_PLAIN_TEST_KEY_UNSET".to_string(),
+            api_key: Some("test-key".to_string()),
+            model: "test/model".to_string(),
+            subagent_model: None,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            max_tool_iterations: 20,
+            db_path: String::new(),
+            skills_dir: String::new(),
+            soul_path: String::new(),
+            memory_path: String::new(),
+            context_window: None,
+            pricing: None,
+        }
+    }
+
     fn retry_test_client(url: &str, attempts: u32) -> LlmClient {
         let cfg = Config {
             api_url: url.to_string(),
@@ -2396,6 +2573,8 @@ mod tests {
             skills_dir: String::new(),
             soul_path: String::new(),
             memory_path: String::new(),
+            context_window: None,
+            pricing: None,
         };
         let mut client = LlmClient::from_config(&cfg, true).expect("client");
         client.retry = RetryPolicy {
@@ -2630,6 +2809,7 @@ mod tests {
             prompt_tokens_details: None,
             cached_tokens: None,
             cache_read_input_tokens: None,
+            cost: None,
         })
     }
 
@@ -2672,6 +2852,8 @@ mod tests {
             tools_schema: &schema,
             delegate_backend: &delegate_backend,
             session_id: "telemetry-test",
+            config: &plain_config(),
+            file_tracker: &tools::FileTracker::default(),
         };
         let mut messages = vec![system_chat_message("fixed prefix".to_string())];
         let mut cwd = root.clone();
@@ -2711,5 +2893,278 @@ mod tests {
         assert_eq!(telemetry.delegate_completion_tokens, 20);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ------------------------------------------------------------------
+    // v0.8: fuel gauge placement, cache-stable prefix and /reset.
+    // ------------------------------------------------------------------
+
+    /// Replays queued replies and records every request's message list.
+    struct RecordingBackend {
+        replies: std::sync::Mutex<std::collections::VecDeque<(ChatMessage, Option<Usage>)>>,
+        requests: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    impl ChatBackend for RecordingBackend {
+        fn chat<'a>(
+            &'a self,
+            messages: &'a [ChatMessage],
+            _tools_schema: &'a Value,
+            _session_id: Option<&'a str>,
+        ) -> ChatFuture<'a> {
+            self.requests.lock().unwrap().push(messages.to_vec());
+            let next = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or((assistant_reply("done", None), None));
+            Box::pin(async move { Ok(next) })
+        }
+    }
+
+    fn serialized(messages: &[ChatMessage]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_system_prefix_stays_byte_identical_and_gauges_only_end_tool_results() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("mergen_prefix_{nanos}"));
+        std::fs::create_dir_all(root.join("skills")).unwrap();
+        std::fs::write(root.join("SOUL.md"), "# Soul\nBe brief.\n").unwrap();
+        std::fs::write(root.join("MEMORY.md"), "- uses cargo\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "alpha\n").unwrap();
+
+        let build_prefix = || {
+            build_fixed_system_prompt(
+                &root.join("SOUL.md"),
+                &root.join("MEMORY.md"),
+                &root.join("skills"),
+                &root,
+                None,
+            )
+        };
+        let prefix = build_prefix();
+        assert_eq!(
+            prefix.as_bytes(),
+            build_prefix().as_bytes(),
+            "deterministic"
+        );
+        assert!(
+            !prefix.contains("[gauge"),
+            "the gauge never enters the prefix"
+        );
+
+        let call = |name: &str, args: &str| assistant_reply("", Some((name, args)));
+        let backend = RecordingBackend {
+            replies: std::sync::Mutex::new(
+                vec![
+                    (
+                        call("bash_exec", r#"{"command":"echo hi"}"#),
+                        usage(1_000, 20),
+                    ),
+                    (
+                        call("read_file", r#"{"path":"notes.txt"}"#),
+                        usage(1_100, 20),
+                    ),
+                    (assistant_reply("first done", None), usage(1_200, 10)),
+                    (
+                        call("bash_exec", r#"{"command":"exit 2"}"#),
+                        usage(1_300, 20),
+                    ),
+                    (assistant_reply("second done", None), usage(1_400, 10)),
+                ]
+                .into(),
+            ),
+            requests: std::sync::Mutex::new(Vec::new()),
+        };
+        let delegate_backend: Arc<dyn ChatBackend + Send + Sync> =
+            Arc::new(QueueBackend::new(vec![]));
+        let store = MemoryStore::open_in_memory().unwrap();
+        let schema = tools::tool_definitions();
+        let skills_dir = root.join("skills");
+        let planning_dir = root.join(".planning");
+        let mut config = plain_config();
+        config.context_window = Some(10_000);
+        let tracker = tools::FileTracker::default();
+        let env = CliTurnEnv {
+            memory: &store,
+            skills_dir: &skills_dir,
+            planning_dir: &planning_dir,
+            workspace_root: &root,
+            home_dir: None,
+            max_output_lines: 40,
+            max_output_chars: 4000,
+            max_iterations: 5,
+            tools_schema: &schema,
+            delegate_backend: &delegate_backend,
+            session_id: "prefix-test",
+            config: &config,
+            file_tracker: &tracker,
+        };
+        let mut messages = vec![system_chat_message(prefix.clone())];
+        let mut cwd = root.clone();
+        let mut telemetry = SessionTelemetry::default();
+        let mut observer = CliTurnObserver;
+
+        for input in ["first", "second"] {
+            run_cli_turn(
+                &backend,
+                &env,
+                &mut messages,
+                &mut cwd,
+                input,
+                &mut telemetry,
+                &mut observer,
+            )
+            .await
+            .expect("turn");
+        }
+
+        let requests = backend.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 5);
+        for (i, request) in requests.iter().enumerate() {
+            // The system prompt is byte-for-byte the same on every call ...
+            assert_eq!(request[0].role, "system");
+            assert_eq!(
+                request[0].content.as_deref().unwrap().as_bytes(),
+                prefix.as_bytes(),
+                "call {i} changed the system prompt"
+            );
+            // ... and every request extends the previous one without
+            // rewriting it, so the provider's prefix cache keeps hitting.
+            if i > 0 {
+                let before = serialized(&requests[i - 1]);
+                let now = serialized(request);
+                assert_eq!(
+                    &now[..before.len()],
+                    &before[..],
+                    "call {i} rewrote history"
+                );
+            }
+        }
+
+        // Gauge lines sit only at the end of tool results.
+        let tool_messages: Vec<&ChatMessage> =
+            messages.iter().filter(|m| m.role == "tool").collect();
+        assert_eq!(tool_messages.len(), 3);
+        let gauges: Vec<&str> = tool_messages
+            .iter()
+            .map(|m| m.content.as_deref().unwrap().lines().last().unwrap())
+            .collect();
+        assert!(
+            gauges[0].starts_with("[gauge turn=1 ctx=1k/10k(10%) cache=0% cost=n/a elapsed="),
+            "{}",
+            gauges[0]
+        );
+        assert!(
+            gauges[1].starts_with("[gauge turn=2 ctx=1.1k/10k(11%) "),
+            "{}",
+            gauges[1]
+        );
+        // Turn 2 continues the session count (3 calls in turn 1 + 1).
+        assert!(
+            gauges[2].starts_with("[gauge turn=4 ctx=1.3k/10k(13%) "),
+            "{}",
+            gauges[2]
+        );
+        for gauge in &gauges {
+            assert!(gauge.ends_with(']'));
+        }
+        for message in messages.iter().filter(|m| m.role != "tool") {
+            assert!(
+                !message
+                    .content
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("[gauge"),
+                "a {} message carries a gauge",
+                message.role
+            );
+        }
+        // The status line still comes first.
+        assert!(tool_messages[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .starts_with("ok=true exit=0 "));
+        assert!(tool_messages[2]
+            .content
+            .as_deref()
+            .unwrap()
+            .starts_with("ok=false exit=2 "));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reset_zeroes_every_session_counter() {
+        let mut telemetry = SessionTelemetry::default();
+        let mut turn = TurnTelemetry::default();
+        turn.record(Some(&Usage {
+            prompt_tokens: 1_000,
+            completion_tokens: 200,
+            cached_tokens: Some(600),
+            cost: Some(0.02),
+            ..Usage::default()
+        }));
+        turn.elapsed = Duration::from_secs(12);
+        telemetry.add_turn(&turn);
+        telemetry.add_delegate_usage(&delegate::DelegateUsage {
+            prompt_tokens: 50,
+            turns: 2,
+            reported_cost_usd: 0.01,
+            reported_cost_calls: 1,
+            ..delegate::DelegateUsage::default()
+        });
+        assert!(telemetry.cost_usd(None).is_some());
+        assert_eq!(telemetry.elapsed_secs(), 12);
+
+        telemetry.reset();
+        assert_eq!(telemetry.prompt_tokens, 0);
+        assert_eq!(telemetry.cached_tokens, 0);
+        assert_eq!(telemetry.cache_hit_ratio_pct(), 0.0);
+        assert_eq!(telemetry.completion_tokens, 0);
+        assert_eq!(telemetry.llm_turns, 0);
+        assert_eq!(telemetry.user_turns, 0);
+        assert_eq!(telemetry.delegate_turns, 0);
+        assert_eq!(telemetry.delegate_prompt_tokens, 0);
+        assert_eq!(telemetry.last_context_tokens, 0);
+        assert_eq!(telemetry.cost_usd(None), None);
+        assert_eq!(telemetry.elapsed_secs(), 0);
+        assert!(telemetry.format_cost_and_time(None).contains("n/a"));
+    }
+
+    #[test]
+    fn the_default_soul_carries_the_three_line_tool_contract() {
+        let soul = include_str!("../SOUL.md");
+        assert_eq!(TOOL_OUTPUT_CONTRACT.lines().count(), 3);
+        for line in TOOL_OUTPUT_CONTRACT.lines() {
+            assert!(soul.contains(line), "SOUL.md is missing: {line}");
+        }
+        // The contract describes the gauge; it never carries a live reading.
+        assert!(
+            !soul
+                .match_indices("[gauge turn=")
+                .any(|(i, m)| soul[i + m.len()..].starts_with(|c: char| c.is_ascii_digit())),
+            "no live gauge value in SOUL.md"
+        );
+
+        let missing = std::env::temp_dir().join("mergen_no_such_soul_dir");
+        let prompt = build_fixed_system_prompt(
+            &missing.join("SOUL.md"),
+            &missing.join("MEMORY.md"),
+            &missing.join("skills"),
+            &missing,
+            None,
+        );
+        assert!(prompt.contains(TOOL_OUTPUT_CONTRACT));
     }
 }

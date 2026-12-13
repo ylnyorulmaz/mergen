@@ -18,6 +18,9 @@ pub(crate) struct DelegateUsage {
     pub(crate) cached_tokens: u64,
     pub(crate) completion_tokens: u64,
     pub(crate) turns: u64,
+    /// Provider-reported cost of the delegate's calls, and how many had one.
+    pub(crate) reported_cost_usd: f64,
+    pub(crate) reported_cost_calls: u64,
 }
 
 impl DelegateUsage {
@@ -26,6 +29,8 @@ impl DelegateUsage {
         self.cached_tokens += other.cached_tokens;
         self.completion_tokens += other.completion_tokens;
         self.turns += other.turns;
+        self.reported_cost_usd += other.reported_cost_usd;
+        self.reported_cost_calls += other.reported_cost_calls;
     }
 }
 

@@ -15,5 +15,16 @@ api_key_env = "OPENROUTER_API_KEY"
 # Model identifier supported by the configured endpoint.
 model = "deepseek/deepseek-chat-v3-0324"
 
-# Maximum lines returned directly from bash_exec before offloading full output to a temp file.
+# Maximum lines returned directly from bash_exec; longer output is digested and saved under .mergen/logs/.
 max_output_lines = 40
+
+# Context window of the model, in tokens, shown by the fuel gauge (default 200000).
+# context_window = 200000
+
+# Optional prices in USD per million tokens, used for the gauge's cost estimate
+# and /stats. Without them Mergen sums the provider-reported cost when available
+# (e.g. OpenRouter), otherwise it shows cost=n/a.
+# [pricing]
+# input_per_mtok = 0.27
+# cached_input_per_mtok = 0.07
+# output_per_mtok = 1.10

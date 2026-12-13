@@ -239,6 +239,9 @@ textarea.toml:focus { border-color: var(--accent); }
       <div class="kv"><span class="k">out</span><span class="v" id="tOut">0</span></div>
       <div class="kv"><span class="k">turns</span><span class="v" id="tTurns">0</span></div>
       <div class="kv"><span class="k">delegate turns</span><span class="v" id="tDel">0</span></div>
+      <div class="kv"><span class="k">context</span><span class="v" id="tCtx">0</span></div>
+      <div class="kv"><span class="k">cost</span><span class="v" id="tCost">n/a</span></div>
+      <div class="kv"><span class="k">elapsed</span><span class="v" id="tElapsed">0s</span></div>
     </section>
 
     <section>
@@ -477,9 +480,39 @@ async function refreshStatus() {
     const ratio = t.cache_hit_ratio_pct || 0;
     $("tRatio").textContent = ratio.toFixed(1) + "%";
     $("tBar").style.width = Math.max(0, Math.min(100, ratio)) + "%";
+    renderGaugeExtras(t);
   } catch (e) {
     if (String(e.message) !== "unauthorized") showGate(String(e.message));
   }
+}
+
+/* Same compact formats as the `[gauge ...]` line. */
+function fmtTokens(n) {
+  n = Number(n) || 0;
+  if (n < 1000) return String(n);
+  const [unit, suffix] = n < 999950 ? [1000, "k"] : [1000000, "M"];
+  return (n / unit).toFixed(1).replace(/\.0$/, "") + suffix;
+}
+
+function fmtElapsed(secs) {
+  secs = Math.max(0, Math.floor(Number(secs) || 0));
+  if (secs < 60) return secs + "s";
+  const pad = (v) => String(v).padStart(2, "0");
+  if (secs < 3600) return Math.floor(secs / 60) + "m" + pad(secs % 60) + "s";
+  return Math.floor(secs / 3600) + "h" + pad(Math.floor((secs % 3600) / 60)) + "m";
+}
+
+function renderGaugeExtras(t) {
+  const used = t.context_tokens || 0;
+  const max = t.context_window || 0;
+  $("tCtx").textContent = max
+    ? fmtTokens(used) + "/" + fmtTokens(max) + " (" + Math.round(used * 100 / max) + "%)"
+    : fmtTokens(used);
+  const cost = t.cost_usd;
+  $("tCost").textContent = (typeof cost === "number")
+    ? "$" + (cost > 0 && cost < 0.01 ? cost.toFixed(4) : cost.toFixed(2))
+    : "n/a";
+  $("tElapsed").textContent = fmtElapsed(t.elapsed_secs);
 }
 
 async function refreshSkills() {
